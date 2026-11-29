@@ -8,10 +8,13 @@ final class PhysicalDisplayNotifications {
     static let name = Notification.Name("local.mashijia.physicalDisplayParametersChanged")
     static let screenWakeName = Notification.Name("local.mashijia.physicalScreensDidWake")
     nonisolated static let removedExternalIDUserInfoKey = "removedExternalID"
+    nonisolated static let externalAwakenedUserInfoKey = "externalAwakened"
 
     private var gate: RDTopologyGate
     private var knownPhysicalExternals: Set<CGDirectDisplayID> = []
+    private var awakePhysicalExternals: Set<CGDirectDisplayID> = []
     private(set) var lastRemovedExternalID: CGDirectDisplayID = 0
+    private(set) var lastExternalAwakened = false
     private let snapshot: () -> RDTopology
     private var emit: () -> Void
     private let emitScreenWake: () -> Void
@@ -21,18 +24,41 @@ final class PhysicalDisplayNotifications {
     private var workspaceObservers: [NSObjectProtocol] = []
     private var sleeping = false
 
+    private static func awakeExternals(in topology: RDTopology) -> Set<CGDirectDisplayID> {
+        guard topology.valid else { return [] }
+        var copy = topology
+        var ids: Set<CGDirectDisplayID> = []
+        let expectedFlags = RD_ONLINE | RD_ACTIVE
+        for idx in 0..<copy.physicalCount {
+            let row = RDPhysicalDisplayAt(&copy, idx)
+            if (row.flags & RD_BUILTIN) == 0,
+               (row.flags & RD_VIRTUAL) == 0,
+               (row.flags & (RD_ONLINE | RD_ACTIVE | RD_ASLEEP)) == expectedFlags,
+               row.boundWidth > 1, row.boundHeight > 1 {
+                ids.insert(row.id)
+            }
+        }
+        return ids
+    }
+
     init(snapshot: @escaping () -> RDTopology = { RDReadSystemTopology() }, watchSystem: Bool = true, emit: (() -> Void)? = nil, emitScreenWake: (() -> Void)? = nil) {
         self.snapshot = snapshot
         self.emit = emit ?? {}
         self.emitScreenWake = emitScreenWake ?? { NSWorkspace.shared.notificationCenter.post(name: Self.screenWakeName, object: nil) }
         let initial = snapshot()
         gate = RDTopologyGateCreate(initial)
+        awakePhysicalExternals = Self.awakeExternals(in: initial)
         rememberExternals(from: initial)
         if emit == nil {
             self.emit = { [weak self] in
-                let removed = self?.lastRemovedExternalID ?? 0
-                let info: [AnyHashable: Any]? = removed != 0 ? [Self.removedExternalIDUserInfoKey: removed] : nil
-                NotificationCenter.default.post(name: Self.name, object: nil, userInfo: info)
+                var info: [AnyHashable: Any] = [:]
+                if let removed = self?.lastRemovedExternalID, removed != 0 {
+                    info[Self.removedExternalIDUserInfoKey] = removed
+                }
+                if self?.lastExternalAwakened == true {
+                    info[Self.externalAwakenedUserInfoKey] = true
+                }
+                NotificationCenter.default.post(name: Self.name, object: nil, userInfo: info.isEmpty ? nil : info)
             }
         }
         guard watchSystem else { return }
@@ -96,8 +122,15 @@ final class PhysicalDisplayNotifications {
                 lastRemovedExternalID = vanished
             }
         }
+        let nowAwake = Self.awakeExternals(in: current)
+        let awakened = current.valid && !nowAwake.subtracting(awakePhysicalExternals).isEmpty
+        if current.valid {
+            awakePhysicalExternals = nowAwake
+        }
+        lastExternalAwakened = awakened
         rememberExternals(from: current)
-        if !reliableCallbacks || RDTopologyShouldProcess(&gate, current, event, display) { emit() }
+        let shouldProcess = RDTopologyShouldProcess(&gate, current, event, display)
+        if !reliableCallbacks || shouldProcess || awakened { emit() }
     }
 
     func clearRemovedExternalIfRecovered(_ id: CGDirectDisplayID) {
@@ -107,11 +140,19 @@ final class PhysicalDisplayNotifications {
         }
     }
 
-    func noteSleep() { sleeping = true }
+    func noteSleep() {
+        sleeping = true
+        awakePhysicalExternals.removeAll()
+        lastExternalAwakened = false
+    }
     func receiveScreenWake() {
         let event = sleeping ? RDEventWake : RDEventScreenWake
         sleeping = false
         let current = snapshot()
+        if current.valid {
+            awakePhysicalExternals = Self.awakeExternals(in: current)
+        }
+        lastExternalAwakened = false
         rememberExternals(from: current)
         if !reliableCallbacks || RDTopologyShouldProcess(&gate, current, event, 0) { emitScreenWake() }
     }

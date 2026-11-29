@@ -18,8 +18,9 @@ enum DisplaySafetyPolicy {
         current.contains(requested)
     }
 
-    static func shouldRetryRecovery(code: Int32, output: String) -> Bool {
+    static func shouldRetryRecovery(code: Int32, output: String, restoringSavedLayout: Bool = false) -> Bool {
         code != 0 || output.contains("external-available")
+            || (restoringSavedLayout && (output.contains("\"asleep\"") || output.contains("asleep-or-unknown")))
     }
 
     static var lidIsOpen: Bool {
@@ -76,6 +77,7 @@ final class DisplaySafetyRecoveryController {
     private var stopped = false
     private var generation: UInt64 = 0
     private var observedRemovedExternalID: CGDirectDisplayID = 0
+    private var shouldRestoreSavedLayout = false
     private let helper: (String) -> String?
     private let command: (String, [String]) async -> DisplayConsolePaths.ExecResult
     private let wait: (Int) async throws -> Void
@@ -93,14 +95,14 @@ final class DisplaySafetyRecoveryController {
         self.deadlockCheck = deadlockCheck
     }
 
-    func start() {
+    func start(adoptingExisting: Bool = CommandLine.arguments.contains("--rd-adopt-running")) {
         guard observers.isEmpty, screenObserver == nil else { return }
         stopped = false
         let center = NSWorkspace.shared.notificationCenter
         for name in [NSWorkspace.didWakeNotification, NSWorkspace.screensDidWakeNotification, DisplaySafetyPolicy.physicalScreensDidWakeNotification] {
             observers.append(center.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
                 MainActor.assumeIsolated {
-                    self?.noteWake()
+                    self?.noteWake(restoreSavedLayout: name != NSWorkspace.screensDidWakeNotification)
                 }
             })
         }
@@ -112,16 +114,18 @@ final class DisplaySafetyRecoveryController {
         })
         screenObserver = NotificationCenter.default.addObserver(forName: DisplaySafetyPolicy.physicalScreenParametersNotification, object: nil, queue: .main) { [weak self] notification in
             let removed = (notification.userInfo?[PhysicalDisplayNotifications.removedExternalIDUserInfoKey] as? NSNumber)?.uint32Value ?? 0
+            let externalAwakened = (notification.userInfo?[PhysicalDisplayNotifications.externalAwakenedUserInfoKey] as? Bool) == true
             MainActor.assumeIsolated {
                 if removed != 0 { self?.observedRemovedExternalID = removed }
-                self?.handlePhysicalTopologyEvent()
+                self?.handlePhysicalTopologyEvent(restoreSavedLayout: externalAwakened)
             }
         }
-        if !CommandLine.arguments.contains("--rd-adopt-running") { requestRecovery() }
+        if !adoptingExisting { requestRecovery(restoreSavedLayout: true) }
     }
 
     func stop() {
         stopped = true; generation &+= 1
+        shouldRestoreSavedLayout = false
         recoveryTask?.cancel()
         observers.forEach { NSWorkspace.shared.notificationCenter.removeObserver($0) }
         observers.removeAll()
@@ -154,22 +158,23 @@ final class DisplaySafetyRecoveryController {
         generation &+= 1
     }
 
-    func noteWake() {
+    func noteWake(restoreSavedLayout: Bool = true) {
         systemSleeping = false
         sleeping = false
-        requestRecovery()
+        requestRecovery(restoreSavedLayout: restoreSavedLayout)
     }
 
-    private func handlePhysicalTopologyEvent() {
+    func handlePhysicalTopologyEvent(restoreSavedLayout: Bool = false) {
         if sleeping && !systemSleeping && (observedRemovedExternalID != 0 || PhysicalDisplayNotifications.shared.lastRemovedExternalID != 0) && deadlockCheck() {
             sleeping = false
         }
-        requestRecovery()
+        requestRecovery(restoreSavedLayout: restoreSavedLayout)
     }
 
-    func requestRecovery(removedExternal: CGDirectDisplayID = 0) {
+    func requestRecovery(removedExternal: CGDirectDisplayID = 0, restoreSavedLayout: Bool = false) {
         if removedExternal != 0 { observedRemovedExternalID = removedExternal }
         guard !sleeping, !systemSleeping, !stopped else { return }
+        shouldRestoreSavedLayout = shouldRestoreSavedLayout || restoreSavedLayout
         generation &+= 1
         guard recoveryTask == nil else { return }
         recoveryTask = Task {
@@ -186,12 +191,14 @@ final class DisplaySafetyRecoveryController {
                 guard !Task.isCancelled, !sleeping, !systemSleeping, !stopped else { return }
                 if generation != observed { attempt = 0; continue }
                 if result.code == 0 {
-                    let managerArgs = removal != 0 ? ["safety-recover", "--observed-removal", String(removal)] : ["safety-recover"]
+                    var managerArgs = shouldRestoreSavedLayout ? ["reconcile", "--layout-only"] : ["safety-recover"]
+                    if removal != 0 { managerArgs += ["--observed-removal", String(removal)] }
                     result = await command(manager, managerArgs)
                 }
                 guard !Task.isCancelled, !sleeping, !systemSleeping, !stopped else { return }
                 if generation != observed { attempt = 0; continue }
-                guard DisplaySafetyPolicy.shouldRetryRecovery(code: result.code, output: result.output), attempt < 3 else {
+                guard DisplaySafetyPolicy.shouldRetryRecovery(code: result.code, output: result.output, restoringSavedLayout: shouldRestoreSavedLayout), attempt < 3 else {
+                    shouldRestoreSavedLayout = false
                     if result.code == 0 && removal != 0 {
                         PhysicalDisplayNotifications.shared.clearRemovedExternalIfRecovered(removal)
                         if observedRemovedExternalID == removal { observedRemovedExternalID = 0 }

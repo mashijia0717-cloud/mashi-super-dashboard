@@ -231,7 +231,11 @@ final class DisplayConsoleDashboardView: NSView {
                 return "\(title)  ·  \(mode)"
             }
             let otherScreens = screenNames.filter { screen in !active.contains { $0.id == screen.id } }
-            topology.stringValue = (panels + otherScreens.map(\.name)).joined(separator: "\n")
+            var rows = panels + otherScreens.map(\.name)
+            if trial == nil, let remembered = current.rememberedLayout, remembered != current.liveLayout {
+                rows.append("上次保留：\(remembered.title)")
+            }
+            topology.stringValue = rows.joined(separator: "\n")
         } else {
             topology.stringValue = hasSnapshot ? "当前没有在线的屏幕" : "正在读取屏幕…"
         }
@@ -321,7 +325,7 @@ final class DisplayConsoleDashboardView: NSView {
         let index = layouts.selectedSegment
         guard ScreenPageLayout.allCases.indices.contains(index), layouts.isEnabled(forSegment: index) else { render(); return }
         let layout = ScreenPageLayout.allCases[index]
-        guard layout != current.liveLayout || layout.rawValue != current.savedLayout else { return }
+        guard layout != current.liveLayout || layout != current.rememberedLayout else { return }
         let target = current.aoc?.id
         let epoch = topologyGeneration
         runOperation("正在切换布局…") { [self] in
@@ -379,7 +383,7 @@ final class DisplayConsoleDashboardView: NSView {
                 return "布局确认状态已变化，请查看当前布局。"
             }
             let reply = await Task.detached { io.command("DisplayManager", [keeping ? "confirm" : "rollback-now", trial.token], timeout: 12) }.value
-            return reply.succeeded ? (keeping ? "已保留布局" : "已还原布局") : "操作失败：\(reply.failure)"
+            return reply.succeeded ? (keeping ? "已记住布局" : "已还原布局") : "操作失败：\(reply.failure)"
         }
     }
 

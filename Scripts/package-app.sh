@@ -3,7 +3,7 @@ set -euo pipefail
 
 project_root=$(cd "$(dirname "$0")/.." && pwd -P)
 app_name='Super Dashboard'
-version='3.0.6'
+version='3.0.8'
 bundle_name='CPAQuotaBar_CPAQuotaBar.bundle'
 configuration=release
 output_dir="$project_root/dist"
@@ -25,7 +25,7 @@ Usage: Scripts/package-app.sh [options]
                             (default: next to the selected binary)
   --helpers-dir DIR         Reuse all four already rebuilt, relocatable helpers
                             (default: compile Helpers/ into temporary staging)
-  --zip                     Also create Super Dashboard-3.0.6.zip
+  --zip                     Also create Super Dashboard-3.0.8.zip
   -h, --help                Show this help
 
 Requires macOS and an arm64 application binary with an app-aware resource
