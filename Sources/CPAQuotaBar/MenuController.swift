@@ -228,6 +228,7 @@ class LiquidGlassCardView: NSView {
 
 @MainActor
 final class MenuController: NSObject {
+    private let menuExtraManager: MenuExtraManager?
     private let statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
     private var loadedPanel: AnchoredStatusPanel?
     private var loadedContentController: QuotaPopoverViewController?
@@ -257,7 +258,8 @@ final class MenuController: NSObject {
     private lazy var displayScenes = DisplaySceneController(keepAwake: keepAwake)
     private let displaySafetyRecovery = DisplaySafetyRecoveryController()
 
-    override init() {
+    init(menuExtraManager: MenuExtraManager? = nil) {
+        self.menuExtraManager = menuExtraManager
         super.init()
         if let button = statusItem.button {
             button.imagePosition = .imageOnly
@@ -279,6 +281,7 @@ final class MenuController: NSObject {
 
     private func makeContentController() -> QuotaPopoverViewController {
         let controller = QuotaPopoverViewController()
+        controller.menuExtraManager = menuExtraManager
         controller.onSettings = { [weak self] in self?.showSettings() }
         controller.onQuit = { NSApplication.shared.terminate(nil) }
         controller.onPreferredSizeChanged = { [weak self] size in
@@ -291,6 +294,7 @@ final class MenuController: NSObject {
     }
 
     func start() {
+        menuExtraManager?.start()
         displaySafetyRecovery.start()
         keepAwake.start()
         IntegratedHotCornerController.shared.sync()
@@ -304,6 +308,7 @@ final class MenuController: NSObject {
     func stop() {
         displaySafetyRecovery.stop()
         loadedPanel?.closePanel()
+        menuExtraManager?.stop()
         workspaceObservers.forEach { NSWorkspace.shared.notificationCenter.removeObserver($0) }
         workspaceObservers.removeAll()
         screenClean.exit()
@@ -413,8 +418,8 @@ final class MenuController: NSObject {
         contentController.showToolboxPage()
     }
 
-    func showRunningAppsPage(ports: Bool = false) {
-        contentController.showRunningAppsPage(ports: ports)
+    func showRunningAppsPage(_ submode: RunningPageSubmode = .apps) {
+        contentController.showRunningAppsPage(submode)
     }
 
     func showDiskCleanupPage() {
@@ -764,6 +769,9 @@ final class QuotaPopoverViewController: NSViewController {
     private var runningSubmode: RunningPageSubmode = .apps
     private var runningSearchQuery: String = ""
     private var runningToolbar: RunningAppsToolbarView?
+    var menuExtraManager: (any MenuExtraViewManaging)?
+    var editingMenuExtras: Bool { selectedPage == 2 && runningSubmode == .menuBar && menuExtraManager?.busy == true }
+    private var menuExtraView: MenuExtraManagerView?
     private var runningRows: [RunningAppIdentity: RunningAppRowView] = [:]
     private var portRows: [String: ListeningPortRowView] = [:]
 
@@ -873,6 +881,7 @@ final class QuotaPopoverViewController: NSViewController {
     }
 
     private func renderSelectedPage() {
+        if selectedPage != 2 || runningSubmode != .menuBar { menuExtraView?.setPresented(false) }
         displayConsoleDashboard?.isPresented = isPopoverVisible && selectedPage == 8
         stopSystemSampling()
         stopAppsSampling()
@@ -1013,8 +1022,10 @@ final class QuotaPopoverViewController: NSViewController {
     private func jumpToPage(_ page: Int) {
         loadViewIfNeeded()
         if !segmentPages.contains(page) {
-            UserDefaults.standard.set(true, forKey: "dashboardPageVisible\(page)")
-            configureVisiblePages()
+            if !AppDelegate.isOfflineCapture {
+                UserDefaults.standard.set(true, forKey: "dashboardPageVisible\(page)")
+            }
+            configureVisiblePages(including: page)
         }
         selectedPage = page
         pageControl.selectedSegment = segmentPages.firstIndex(of: page) ?? 0
@@ -1023,6 +1034,7 @@ final class QuotaPopoverViewController: NSViewController {
 
     func setPopoverVisible(_ visible: Bool) {
         isPopoverVisible = visible
+        menuExtraView?.setPresented(visible && selectedPage == 2 && runningSubmode == .menuBar)
         displayConsoleDashboard?.isPresented = visible && selectedPage == 8
         powerDashboard?.setAnimationsActive(visible && selectedPage == 3)
         if visible && isServerPage { magpieDashboard.show(page: selectedPage == 5 ? .routing : .usage) }
@@ -1056,10 +1068,9 @@ final class QuotaPopoverViewController: NSViewController {
         jumpToPage(7)
     }
 
-    func showRunningAppsPage(ports: Bool = false) {
-        runningSubmode = ports ? .ports : .apps
+    func showRunningAppsPage(_ submode: RunningPageSubmode = .apps) {
+        runningSubmode = submode
         jumpToPage(2)
-        if ports { triggerPortScan() }
     }
 
     func showDiskCleanupPage() {
@@ -1475,6 +1486,21 @@ final class QuotaPopoverViewController: NSViewController {
 
     private func rebuildRunningListItems() {
         guard selectedPage == 2 else { return }
+        if runningSubmode == .menuBar {
+            let managerView = menuExtraView ?? MenuExtraManagerView(manager: menuExtraManager)
+            if menuExtraView == nil {
+                managerView.translatesAutoresizingMaskIntoConstraints = false
+                managerView.widthAnchor.constraint(equalToConstant: Tokens.cardWidth).isActive = true
+                managerView.onHeightChanged = { [weak self] in self?.updatePreferredHeight() }
+                menuExtraView = managerView
+            }
+            runningToolbar?.updateSummary("", submode: .menuBar, mode: runningAppsSortMode)
+            replaceRunningContent(with: [managerView])
+            managerView.setPresented(isPopoverVisible)
+            updatePreferredHeight()
+            return
+        }
+        menuExtraView?.setPresented(false)
         let q = runningSearchQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
 
         if runningSubmode == .ports {
@@ -1804,7 +1830,7 @@ final class QuotaPopoverViewController: NSViewController {
             updatedLabel.stringValue = "每 1 秒实时更新"
         case 2:
             headerTitleLabel.stringValue = "运行中"
-            updatedLabel.stringValue = "应用与监听端口猎手"
+            updatedLabel.stringValue = "应用、监听端口与菜单栏"
         case 3:
             headerTitleLabel.stringValue = "电源流向"
             updatedLabel.stringValue = "Mac 每 1 秒 · 设备每 5 分钟"
@@ -1823,7 +1849,7 @@ final class QuotaPopoverViewController: NSViewController {
         }
     }
 
-    private func configureVisiblePages() {
+    private func configureVisiblePages(including requestedPage: Int? = nil) {
         let defaults = UserDefaults.standard
         let orderMode = defaults.string(forKey: "dashboardPageOrder") ?? "default"
         let baseOrder: [Int]
@@ -1837,7 +1863,7 @@ final class QuotaPopoverViewController: NSViewController {
         }
         segmentPages = (baseOrder + [5, 6]).filter { page in
             let key = "dashboardPageVisible\(page)"
-            return defaults.object(forKey: key) as? Bool ?? true
+            return page == requestedPage || (defaults.object(forKey: key) as? Bool ?? true)
         }
         if segmentPages.isEmpty { segmentPages = [1] }
         if !segmentPages.contains(selectedPage) { selectedPage = segmentPages[0] }
@@ -1925,7 +1951,7 @@ final class QuotaPopoverViewController: NSViewController {
         let menu = NSMenu()
         let pageItems: [(String, Int)] = [
             ("系统状态", 1),
-            ("运行与端口", 2),
+            ("运行应用、端口与菜单栏", 2),
             ("电源流向", 3),
             ("内存与磁盘清理", 4),
             ("显示器控制台", 8),
@@ -2192,16 +2218,19 @@ final class AnchoredStatusPanel: NSPanel {
     }
 
     var dismissesOnOutsideInteraction: Bool {
-        !keepsOpenForDebugCapture && trackingPopupMenu == nil && attachedSheet == nil
+        !keepsOpenForDebugCapture && trackingPopupMenu == nil && attachedSheet == nil &&
+            (contentViewController as? QuotaPopoverViewController)?.editingMenuExtras != true
     }
 
     private func setupEventMonitors() {
         guard clickEventMonitor == nil else { return }
-        clickEventMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] _ in
+        clickEventMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] event in
+            guard !MenuExtraMotion.isPageReorderEvent(event) else { return }
             if self?.dismissesOnOutsideInteraction == true { self?.closePanel() }
         }
 
         localMouseMonitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] event in
+            guard !MenuExtraMotion.isPageReorderEvent(event) else { return event }
             guard let self, self.isVisible else { return event }
             if event.window !== self && event.window?.sheetParent !== self && self.dismissesOnOutsideInteraction { self.closePanel() }
             return event
@@ -2237,7 +2266,7 @@ final class AnchoredStatusPanel: NSPanel {
     @discardableResult
     func show(relativeTo button: NSStatusBarButton) -> Bool {
         guard let window = button.window else { return false }
-        let capturesOffscreen = ProcessInfo.processInfo.environment["SUPER_DASHBOARD_CAPTURE_DIR"] != nil
+        let capturesOffscreen = AppDelegate.isOfflineCapture
         let buttonRect = button.convert(button.bounds, to: nil)
         let buttonScreenRect = window.convertToScreen(buttonRect)
         guard let screen = screen(containing: buttonScreenRect, fallback: window.screen) else { return false }

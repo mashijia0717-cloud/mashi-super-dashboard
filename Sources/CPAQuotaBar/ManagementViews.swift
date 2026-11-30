@@ -12,12 +12,15 @@ final class RunningAppsToolbarView: NSView, NSSearchFieldDelegate {
     private let popup = NSPopUpButton()
     private let refreshPortsButton = NSButton()
     private let searchField = NSSearchField()
+    private lazy var searchBottom = searchField.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -2)
+    private lazy var segmentBottom = submodeSegment.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -2)
 
     init(mode: RunningAppsSortMode, submode: RunningPageSubmode = .apps, query: String = "") {
         super.init(frame: .zero)
         submodeSegment.selectedSegment = RunningPageSubmode.allCases.firstIndex(of: submode) ?? 0
         submodeSegment.controlSize = .small
         submodeSegment.segmentStyle = .rounded
+        submodeSegment.setAccessibilityLabel("运行页面内容")
         submodeSegment.target = self
         submodeSegment.action = #selector(submodeChanged)
         submodeSegment.translatesAutoresizingMaskIntoConstraints = false
@@ -61,7 +64,7 @@ final class RunningAppsToolbarView: NSView, NSSearchFieldDelegate {
         NSLayoutConstraint.activate([
             submodeSegment.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 2),
             submodeSegment.topAnchor.constraint(equalTo: topAnchor, constant: 2),
-            submodeSegment.widthAnchor.constraint(equalToConstant: 96),
+            submodeSegment.widthAnchor.constraint(equalToConstant: 152),
             summaryLabel.leadingAnchor.constraint(equalTo: submodeSegment.trailingAnchor, constant: 8),
             summaryLabel.centerYAnchor.constraint(equalTo: submodeSegment.centerYAnchor),
             summaryLabel.trailingAnchor.constraint(lessThanOrEqualTo: popup.leadingAnchor, constant: -6),
@@ -74,8 +77,7 @@ final class RunningAppsToolbarView: NSView, NSSearchFieldDelegate {
             refreshPortsButton.heightAnchor.constraint(equalToConstant: 24),
             searchField.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 2),
             searchField.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -2),
-            searchField.topAnchor.constraint(equalTo: submodeSegment.bottomAnchor, constant: 6),
-            searchField.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -2)
+            searchField.topAnchor.constraint(equalTo: submodeSegment.bottomAnchor, constant: 6)
         ])
         applySubmode(submode)
     }
@@ -100,6 +102,15 @@ final class RunningAppsToolbarView: NSView, NSSearchFieldDelegate {
     private func applySubmode(_ submode: RunningPageSubmode) {
         popup.isHidden = submode != .apps
         refreshPortsButton.isHidden = submode != .ports
+        summaryLabel.isHidden = submode == .menuBar
+        searchField.isHidden = submode == .menuBar
+        if searchField.isHidden {
+            searchBottom.isActive = false
+            segmentBottom.isActive = true
+        } else {
+            segmentBottom.isActive = false
+            searchBottom.isActive = true
+        }
         searchField.placeholderString = submode == .apps ? "搜索应用名称或 Bundle ID…" : "搜索端口号（如 3000）、进程名或 PID…"
     }
 
