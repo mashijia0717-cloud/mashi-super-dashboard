@@ -515,6 +515,25 @@ struct ScreenPageInteractionTests {
         #expect(!page.log.contains(["blank"]) && !page.log.contains(["ScreenBlank", "--release"]))
     }
 
+    @Test func failedReleaseOnVirtualDesktopKeepsRecoveryAndExplainsThePhysicalDisplayWait() async throws {
+        let page = ScreenPage {
+            $0.foreign = true
+            $0.virtualExternal = true
+            $0.blank = .active
+            $0.failRelease = true
+        }
+        defer { page.window.close() }
+        try await page.wait { (try? page.button("恢复背光").isEnabled) == true }
+        try page.press(page.button("恢复背光"))
+        try await page.wait { page.label("切回共享当前桌面") && (try? page.button("恢复背光").isEnabled) == true }
+        #expect(page.log.filter { $0 == ["ScreenBlank", "--release"] }.count == 1)
+        #expect(!page.log.contains(["blank"]))
+        page.device.update { $0.failRelease = false }
+        try page.press(page.button("恢复背光"))
+        try await page.wait { page.label("正在等待物理屏上线") }
+        #expect(!page.label("已恢复背光"))
+    }
+
     @Test func recoverBuiltinUsesOnlyOwnedStateAndRechecksWhenAOCReconnects() async throws {
         let page = ScreenPage { $0.external = false; $0.owned = true }
         defer { page.window.close() }

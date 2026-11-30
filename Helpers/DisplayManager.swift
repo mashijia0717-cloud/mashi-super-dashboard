@@ -117,7 +117,15 @@ func anyPhysicalExternal() -> CGDirectDisplayID? {
     listAll().first { CGDisplayIsBuiltin($0) == 0 && !isVirtual($0) && CGDisplayIsOnline($0) != 0 }
 }
 
-func builtin() -> CGDirectDisplayID? { listAll().first { CGDisplayIsBuiltin($0) != 0 } }
+func builtin() -> CGDirectDisplayID? { listAll().first { CGDisplayIsBuiltin($0) == 1 } }
+
+func builtinReadyForRecovery(builtin: boolean_t, online: boolean_t, active: boolean_t, asleep: boolean_t) -> Bool {
+    builtin == 1 && online == 1 && active == 1 && asleep == 0
+}
+
+func builtinReadyForRecovery(_ id: CGDirectDisplayID) -> Bool {
+    builtinReadyForRecovery(builtin: CGDisplayIsBuiltin(id), online: CGDisplayIsOnline(id), active: CGDisplayIsActive(id), asleep: CGDisplayIsAsleep(id))
+}
 
 func isBuiltinDisabledWhileLidOpen() -> Bool {
     guard lidIsOpen(), let b = builtin() else { return false }
@@ -165,13 +173,11 @@ func restoreBuiltinIfNeeded(restoreBrightness:Bool=true, ownedBlankRecovery:Bool
     let wasOffline = CGDisplayIsOnline(id) == 0
     if wasOffline { try changeEnabled(id,true) }
     for _ in 0..<15 {
-        if CGDisplayIsOnline(id) != 0 && CGDisplayIsActive(id) != 0 { break }
+        if builtinReadyForRecovery(id) { break }
         usleep(100_000)
     }
-    if !restoreBrightness {
-        guard CGDisplayIsOnline(id) != 0, CGDisplayIsActive(id) != 0 else {throw NSError(domain:"内屏尚不可用",code:1)}
-        return
-    }
+    guard builtinReadyForRecovery(id) else { throw layoutError("内屏尚不可用，保留恢复状态") }
+    if !restoreBrightness { return }
     var currentBrightness: Double? = nil
     for _ in 0..<(wasOffline ? 8 : 3) {
         if let v = readBuiltinBrightnessValue() {
@@ -197,12 +203,13 @@ func restoreBuiltinIfNeeded(restoreBrightness:Bool=true, ownedBlankRecovery:Bool
     } else {
         throw NSError(domain:"内屏亮度读取失败，保留恢复状态",code:1)
     }
-    guard CGDisplayIsOnline(id) != 0, CGDisplayIsActive(id) != 0 else { throw NSError(domain:"内屏尚不可用，保留恢复状态",code:1) }
+    guard builtinReadyForRecovery(id) else { throw layoutError("内屏尚不可用，保留恢复状态") }
     try? FileManager.default.removeItem(at:ownedBuiltinURL)
 }
 
 func changeEnabled(_ id:CGDirectDisplayID,_ enable:Bool) throws {
-    if (CGDisplayIsOnline(id) != 0) == enable { return }
+    let expectedOnline: boolean_t = enable ? 1 : 0
+    if CGDisplayIsOnline(id) == expectedOnline { return }
     guard let h=sky,let sym=dlsym(h,"CGSConfigureDisplayEnabled") else { throw NSError(domain:"内屏开关接口不可用",code:1) }
     if !enable && listAll().filter({ CGDisplayIsOnline($0) != 0 && !isVirtual($0) }).count < 2 { throw NSError(domain:"不能关闭最后一块物理屏幕",code:1) }
     if !enable && CGDisplayIsBuiltin(id) != 0 && (!hasUsableExternal() || external().map { CGDisplayIsActive($0) != 0 && CGDisplayIsAsleep($0) == 0 } != true) { throw NSError(domain:"没有可用的外接屏，保留内建显示器",code:1) }
@@ -215,7 +222,8 @@ func changeEnabled(_ id:CGDirectDisplayID,_ enable:Bool) throws {
     if rc != .success { CGCancelDisplayConfiguration(c);throw NSError(domain:"屏幕开关失败",code:Int(rc.rawValue)) }
     if !enable && !hasUsableExternal() {CGCancelDisplayConfiguration(c);throw NSError(domain:"提交前外屏已失效",code:1)}
     let done=CGCompleteDisplayConfiguration(c,.forSession)
-    for _ in 0..<25 { if (CGDisplayIsOnline(id) != 0)==enable { return }; usleep(100000) }
+    guard done == .success else { throw NSError(domain:"屏幕开关未提交",code:Int(done.rawValue)) }
+    for _ in 0..<25 { if CGDisplayIsOnline(id)==expectedOnline { return }; usleep(100000) }
     throw NSError(domain:"屏幕开关未生效",code:Int(done.rawValue))
 }
 
@@ -823,7 +831,11 @@ if op == "--lifecycle-regression" {
         precondition(challenger >= 0 && flock(challenger,LOCK_EX|LOCK_NB) != 0)
         close(challenger); flock(lease,LOCK_UN); close(lease)
     } catch { fail(error.localizedDescription) }
-    output(["ok":true,"cases":cases.map { $0.0 } + ["invalid-external-mode-never-disables-builtin","ferry-virtual-never-blocks-builtin-recovery","active-native-lock-exclusion","partial-record-preserved","layout-lease-prevents-blank-start"],"realDisplayWrites":0]);exit(0)
+    precondition(builtinReadyForRecovery(builtin:1,online:1,active:1,asleep:0))
+    precondition(!builtinReadyForRecovery(builtin:.max,online:.max,active:.max,asleep:0))
+    precondition(!builtinReadyForRecovery(builtin:0,online:1,active:1,asleep:0))
+    precondition(!builtinReadyForRecovery(builtin:1,online:1,active:1,asleep:1))
+    output(["ok":true,"cases":cases.map { $0.0 } + ["invalid-external-mode-never-disables-builtin","ferry-virtual-never-blocks-builtin-recovery","active-native-lock-exclusion","partial-record-preserved","layout-lease-prevents-blank-start","only-a-confirmed-awake-builtin-completes-recovery"],"realDisplayWrites":0]);exit(0)
 }
 if op=="--self-test" || op=="--safety-regression" {
     let internalScreen=DisplayAvailability(builtin:true,online:true,active:true,asleep:false)

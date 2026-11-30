@@ -395,8 +395,15 @@ final class DisplayConsoleDashboardView: NSView {
             if releasing {
                 return await Task.detached { [io] in
                     guard io.blankState().needsRelease else { return "熄屏状态已变化。" }
-                    let reply = io.command("ScreenBlank", ["--release"], timeout: 6)
-                    return reply.code == 0 && io.blankState() == .idle ? "已恢复背光" : "背光尚未确认恢复，可刷新后重试。"
+                    _ = io.command("ScreenBlank", ["--release"], timeout: 6)
+                    let after = io.snapshot(readBrightness: false)
+                    if after.blank == .idle {
+                        return after.physicalOnline.contains(where: \.isReady) ? "已恢复背光" : "熄屏会话已结束，正在等待物理屏上线。"
+                    }
+                    if after.blank.needsRelease, after.physicalOnline.isEmpty, after.online.contains(where: { $0.virtual == true }) {
+                        return "当前只有远控虚拟屏在线。若正在独占显示，请切回共享当前桌面，内屏会继续恢复。"
+                    }
+                    return "背光尚未确认恢复，可刷新后重试。"
                 }.value
             }
             let live = await Task.detached { [io] in io.snapshot(readBrightness: false) }.value
