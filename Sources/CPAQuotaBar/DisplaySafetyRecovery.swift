@@ -116,8 +116,7 @@ final class DisplaySafetyRecoveryController {
             let removed = (notification.userInfo?[PhysicalDisplayNotifications.removedExternalIDUserInfoKey] as? NSNumber)?.uint32Value ?? 0
             let externalAwakened = (notification.userInfo?[PhysicalDisplayNotifications.externalAwakenedUserInfoKey] as? Bool) == true
             MainActor.assumeIsolated {
-                if removed != 0 { self?.observedRemovedExternalID = removed }
-                self?.handlePhysicalTopologyEvent(restoreSavedLayout: externalAwakened)
+                self?.handlePhysicalTopologyEvent(removedExternal: removed, restoreSavedLayout: externalAwakened)
             }
         }
         if !adoptingExisting { requestRecovery(restoreSavedLayout: true) }
@@ -164,7 +163,8 @@ final class DisplaySafetyRecoveryController {
         requestRecovery(restoreSavedLayout: restoreSavedLayout)
     }
 
-    func handlePhysicalTopologyEvent(restoreSavedLayout: Bool = false) {
+    func handlePhysicalTopologyEvent(removedExternal: CGDirectDisplayID = 0, restoreSavedLayout: Bool = false) {
+        observedRemovedExternalID = removedExternal
         if sleeping && !systemSleeping && (observedRemovedExternalID != 0 || PhysicalDisplayNotifications.shared.lastRemovedExternalID != 0) && deadlockCheck() {
             sleeping = false
         }

@@ -11,8 +11,9 @@ final class PhysicalDisplayNotifications {
     nonisolated static let externalAwakenedUserInfoKey = "externalAwakened"
 
     private var gate: RDTopologyGate
-    private var knownPhysicalExternals: Set<CGDirectDisplayID> = []
+    private var onlinePhysicalExternals: Set<CGDirectDisplayID> = []
     private var awakePhysicalExternals: Set<CGDirectDisplayID> = []
+    private var settlementTask: Task<Void, Never>?
     private(set) var lastRemovedExternalID: CGDirectDisplayID = 0
     private(set) var lastExternalAwakened = false
     private let snapshot: () -> RDTopology
@@ -23,20 +24,17 @@ final class PhysicalDisplayNotifications {
     private var reliableCallbacks = true
     private var workspaceObservers: [NSObjectProtocol] = []
     private var sleeping = false
+    private var systemSleeping = false
 
-    private static func awakeExternals(in topology: RDTopology) -> Set<CGDirectDisplayID> {
+    private static func externalIDs(in topology: RDTopology, awakeOnly: Bool = false) -> Set<CGDirectDisplayID> {
         guard topology.valid else { return [] }
         var copy = topology
         var ids: Set<CGDirectDisplayID> = []
-        let expectedFlags = RD_ONLINE | RD_ACTIVE
         for idx in 0..<copy.physicalCount {
             let row = RDPhysicalDisplayAt(&copy, idx)
-            if (row.flags & RD_BUILTIN) == 0,
-               (row.flags & RD_VIRTUAL) == 0,
-               (row.flags & (RD_ONLINE | RD_ACTIVE | RD_ASLEEP)) == expectedFlags,
-               row.boundWidth > 1, row.boundHeight > 1 {
-                ids.insert(row.id)
-            }
+            guard (row.flags & (RD_BUILTIN | RD_VIRTUAL | RD_ONLINE)) == RD_ONLINE else { continue }
+            let awake = (row.flags & (RD_ACTIVE | RD_ASLEEP)) == RD_ACTIVE && row.boundWidth > 1 && row.boundHeight > 1
+            if !awakeOnly || awake { ids.insert(row.id) }
         }
         return ids
     }
@@ -47,8 +45,8 @@ final class PhysicalDisplayNotifications {
         self.emitScreenWake = emitScreenWake ?? { NSWorkspace.shared.notificationCenter.post(name: Self.screenWakeName, object: nil) }
         let initial = snapshot()
         gate = RDTopologyGateCreate(initial)
-        awakePhysicalExternals = Self.awakeExternals(in: initial)
-        rememberExternals(from: initial)
+        onlinePhysicalExternals = Self.externalIDs(in: initial)
+        awakePhysicalExternals = Self.externalIDs(in: initial, awakeOnly: true)
         if emit == nil {
             self.emit = { [weak self] in
                 var info: [AnyHashable: Any] = [:]
@@ -74,7 +72,7 @@ final class PhysicalDisplayNotifications {
         let workspace = NSWorkspace.shared.notificationCenter
         for name in [NSWorkspace.willSleepNotification, NSWorkspace.screensDidSleepNotification] {
             workspaceObservers.append(workspace.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
-                MainActor.assumeIsolated { self?.noteSleep() }
+                MainActor.assumeIsolated { self?.noteSleep(system: name == NSWorkspace.willSleepNotification) }
             })
         }
         workspaceObservers.append(workspace.addObserver(forName: NSWorkspace.screensDidWakeNotification, object: nil, queue: .main) { [weak self] _ in
@@ -82,78 +80,80 @@ final class PhysicalDisplayNotifications {
         })
     }
 
-    private func rememberExternals(from topology: RDTopology) {
-        guard topology.valid else { return }
-        var copy = topology
-        var currentExternals: Set<CGDirectDisplayID> = []
-        for idx in 0..<copy.physicalCount {
-            let row = RDPhysicalDisplayAt(&copy, idx)
-            if (row.flags & RD_BUILTIN) == 0 && (row.flags & RD_VIRTUAL) == 0 && (row.flags & RD_ONLINE) != 0 {
-                knownPhysicalExternals.insert(row.id)
-                currentExternals.insert(row.id)
-            }
+    func receive(_ event: RDEvent, display: CGDirectDisplayID = 0, flags: CGDisplayChangeSummaryFlags = []) {
+        process(snapshot(), event: event, display: display, flags: flags)
+    }
+
+    private func updateExternals(_ current: RDTopology, display: CGDirectDisplayID, flags: CGDisplayChangeSummaryFlags) {
+        let previousRemoval = lastRemovedExternalID
+        let removed = flags.contains(.removeFlag) && onlinePhysicalExternals.contains(display)
+        if removed {
+            lastRemovedExternalID = display
         }
-        if !currentExternals.isEmpty, currentExternals.contains(lastRemovedExternalID) {
-            lastRemovedExternalID = 0
+        lastExternalAwakened = false
+        if current.valid {
+            let online = Self.externalIDs(in: current)
+            let awake = Self.externalIDs(in: current, awakeOnly: true)
+            let returned = !removed && online.contains(previousRemoval) &&
+                (!onlinePhysicalExternals.contains(previousRemoval) || (display == previousRemoval && flags.contains(.addFlag)))
+            if returned {
+                lastRemovedExternalID = 0
+                settlementTask?.cancel()
+            } else if lastRemovedExternalID == 0, online.isEmpty, let vanished = onlinePhysicalExternals.min() {
+                lastRemovedExternalID = vanished
+            }
+            lastExternalAwakened = awake.subtracting(awakePhysicalExternals).contains { $0 != lastRemovedExternalID }
+                || (returned && awake.contains(previousRemoval))
+            onlinePhysicalExternals = online
+            awakePhysicalExternals = awake
+        }
+        if lastRemovedExternalID != 0 && lastRemovedExternalID != previousRemoval && !systemSleeping {
+            observeSettlement()
         }
     }
 
-    func receive(_ event: RDEvent, display: CGDirectDisplayID = 0, flags: CGDisplayChangeSummaryFlags = []) {
-        var current = snapshot()
-        if flags.contains(.removeFlag), knownPhysicalExternals.contains(display) {
-            lastRemovedExternalID = display
-        } else if flags.contains(.addFlag) {
-            for idx in 0..<current.physicalCount {
-                let row = RDPhysicalDisplayAt(&current, idx)
-                if row.id == display && (row.flags & RD_BUILTIN) == 0 && (row.flags & RD_VIRTUAL) == 0 {
-                    lastRemovedExternalID = 0
-                }
-            }
-        } else if current.valid {
-            // Also detect implicit physical removal when an external disappears between snapshots
-            var stillOnline: Set<CGDirectDisplayID> = []
-            for idx in 0..<current.physicalCount {
-                let row = RDPhysicalDisplayAt(&current, idx)
-                if (row.flags & RD_BUILTIN) == 0 && (row.flags & RD_VIRTUAL) == 0 && (row.flags & RD_ONLINE) != 0 {
-                    stillOnline.insert(row.id)
-                }
-            }
-            if let vanished = knownPhysicalExternals.subtracting(stillOnline).first, stillOnline.isEmpty {
-                lastRemovedExternalID = vanished
-            }
-        }
-        let nowAwake = Self.awakeExternals(in: current)
-        let awakened = current.valid && !nowAwake.subtracting(awakePhysicalExternals).isEmpty
-        if current.valid {
-            awakePhysicalExternals = nowAwake
-        }
-        lastExternalAwakened = awakened
-        rememberExternals(from: current)
+    private func process(_ current: RDTopology, event: RDEvent, display: CGDirectDisplayID = 0, flags: CGDisplayChangeSummaryFlags = []) {
+        let previousRemoval = lastRemovedExternalID
+        updateExternals(current, display: display, flags: flags)
         let shouldProcess = RDTopologyShouldProcess(&gate, current, event, display)
-        if !reliableCallbacks || shouldProcess || awakened { emit() }
+        if !reliableCallbacks || shouldProcess || lastExternalAwakened || previousRemoval != lastRemovedExternalID { emit() }
+    }
+
+    private func observeSettlement() {
+        settlementTask?.cancel()
+        settlementTask = Task { [weak self] in
+            for delay in [200, 500, 1000, 2000] {
+                do { try await Task.sleep(for: .milliseconds(delay)) } catch { return }
+                guard let self, !Task.isCancelled else { return }
+                var current = snapshot()
+                if current.valid && (!gate.initialized || !RDSamePhysical(&gate.previous, &current)) {
+                    process(current, event: RDEventScreenParameters)
+                }
+            }
+        }
     }
 
     func clearRemovedExternalIfRecovered(_ id: CGDirectDisplayID) {
-        if lastRemovedExternalID == id {
+        if lastRemovedExternalID == id && !onlinePhysicalExternals.contains(id) {
             lastRemovedExternalID = 0
-            knownPhysicalExternals.remove(id)
         }
     }
 
-    func noteSleep() {
+    func noteSleep(system: Bool = false) {
+        if system { systemSleeping = true; settlementTask?.cancel() }
         sleeping = true
         awakePhysicalExternals.removeAll()
         lastExternalAwakened = false
     }
     func receiveScreenWake() {
         let event = sleeping ? RDEventWake : RDEventScreenWake
+        let resumeRemoval = systemSleeping ? lastRemovedExternalID : 0
         sleeping = false
+        systemSleeping = false
         let current = snapshot()
-        if current.valid {
-            awakePhysicalExternals = Self.awakeExternals(in: current)
-        }
+        updateExternals(current, display: 0, flags: [])
+        if resumeRemoval != 0 && lastRemovedExternalID == resumeRemoval { observeSettlement() }
         lastExternalAwakened = false
-        rememberExternals(from: current)
         if !reliableCallbacks || RDTopologyShouldProcess(&gate, current, event, 0) { emitScreenWake() }
     }
 
@@ -164,6 +164,7 @@ final class PhysicalDisplayNotifications {
     }
 
     func stop() {
+        settlementTask?.cancel()
         if let observer { NotificationCenter.default.removeObserver(observer); self.observer = nil }
         workspaceObservers.forEach { NSWorkspace.shared.notificationCenter.removeObserver($0) }
         workspaceObservers.removeAll()
