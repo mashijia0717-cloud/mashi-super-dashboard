@@ -19,11 +19,13 @@ enum RunningAppsSortMode: String, CaseIterable, Sendable {
 enum RunningPageSubmode: String, CaseIterable, Sendable {
     case apps
     case ports
+    case menuBar
 
     var title: String {
         switch self {
         case .apps: "应用"
         case .ports: "端口"
+        case .menuBar: "菜单栏"
         }
     }
 }
