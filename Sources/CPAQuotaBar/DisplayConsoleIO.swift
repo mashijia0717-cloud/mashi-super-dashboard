@@ -50,6 +50,10 @@ struct DisplayConsoleSnapshot: Sendable {
     var knownScreens: Bool { online.allSatisfy { $0.builtin || $0.isAOC } }
     var canEdit: Bool { failure == nil && blank == .idle && trial == nil }
     var canBlank: Bool { canEdit && lidOpen && knownScreens && online.contains(where: \.isReady) && (aoc?.isReady ?? true) }
+    var rememberedLayout: ScreenPageLayout? {
+        guard let savedLayout else { return nil }
+        return savedLayout == "省电办公" ? .external : ScreenPageLayout(rawValue: savedLayout)
+    }
     var liveLayout: ScreenPageLayout? {
         guard aoc != nil, knownScreens else { return nil }
         if online.contains(where: \.mirror) { return .mirrored }
