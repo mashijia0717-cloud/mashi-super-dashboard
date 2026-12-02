@@ -231,7 +231,11 @@ final class DisplayConsoleDashboardView: NSView {
                 return "\(title)  ·  \(mode)"
             }
             let otherScreens = screenNames.filter { screen in !active.contains { $0.id == screen.id } }
-            topology.stringValue = (panels + otherScreens.map(\.name)).joined(separator: "\n")
+            var rows = panels + otherScreens.map(\.name)
+            if trial == nil, let remembered = current.rememberedLayout, remembered != current.liveLayout {
+                rows.append("上次保留：\(remembered.title)")
+            }
+            topology.stringValue = rows.joined(separator: "\n")
         } else {
             topology.stringValue = hasSnapshot ? "当前没有在线的屏幕" : "正在读取屏幕…"
         }
@@ -321,7 +325,7 @@ final class DisplayConsoleDashboardView: NSView {
         let index = layouts.selectedSegment
         guard ScreenPageLayout.allCases.indices.contains(index), layouts.isEnabled(forSegment: index) else { render(); return }
         let layout = ScreenPageLayout.allCases[index]
-        guard layout != current.liveLayout || layout.rawValue != current.savedLayout else { return }
+        guard layout != current.liveLayout || layout != current.rememberedLayout else { return }
         let target = current.aoc?.id
         let epoch = topologyGeneration
         runOperation("正在切换布局…") { [self] in
@@ -379,7 +383,7 @@ final class DisplayConsoleDashboardView: NSView {
                 return "布局确认状态已变化，请查看当前布局。"
             }
             let reply = await Task.detached { io.command("DisplayManager", [keeping ? "confirm" : "rollback-now", trial.token], timeout: 12) }.value
-            return reply.succeeded ? (keeping ? "已保留布局" : "已还原布局") : "操作失败：\(reply.failure)"
+            return reply.succeeded ? (keeping ? "已记住布局" : "已还原布局") : "操作失败：\(reply.failure)"
         }
     }
 
@@ -391,8 +395,15 @@ final class DisplayConsoleDashboardView: NSView {
             if releasing {
                 return await Task.detached { [io] in
                     guard io.blankState().needsRelease else { return "熄屏状态已变化。" }
-                    let reply = io.command("ScreenBlank", ["--release"], timeout: 6)
-                    return reply.code == 0 && io.blankState() == .idle ? "已恢复背光" : "背光尚未确认恢复，可刷新后重试。"
+                    _ = io.command("ScreenBlank", ["--release"], timeout: 6)
+                    let after = io.snapshot(readBrightness: false)
+                    if after.blank == .idle {
+                        return after.physicalOnline.contains(where: \.isReady) ? "已恢复背光" : "熄屏会话已结束，正在等待物理屏上线。"
+                    }
+                    if after.blank.needsRelease, after.physicalOnline.isEmpty, after.online.contains(where: { $0.virtual == true }) {
+                        return "当前只有远控虚拟屏在线。若正在独占显示，请切回共享当前桌面，内屏会继续恢复。"
+                    }
+                    return "背光尚未确认恢复，可刷新后重试。"
                 }.value
             }
             let live = await Task.detached { [io] in io.snapshot(readBrightness: false) }.value

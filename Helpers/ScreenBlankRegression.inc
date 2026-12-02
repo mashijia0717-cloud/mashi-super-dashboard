@@ -29,6 +29,7 @@ static int fakeSetBrightness(CGDirectDisplayID display,float value){
 static void resetScenario(BOOL armed){
  finished=NO;powerIssued=armed;externalDisconnected=NO;externalWasPresent=YES;
  systemSleeping=NO;restoring=NO;restoreRequested=NO;operationGeneration=0;restoreAttempts=0;
+ screenSleepBeforeBlank=NO;lastRecoveryPanels=PanelUnknown;
  blankExternalID=2;testLidOpen=YES;testRecoveryFails=NO;
  testBrightnessWriteFails=NO;testKeyboardWriteFails=NO;
  atomic_store(&removalObserved,false);
@@ -118,6 +119,80 @@ static int runSafetyRegression(void){
  requireSafety(!finished&&[[NSFileManager defaultManager]fileExistsAtPath:statePath],@"partial keyboard restore retains ownership");[passed addObject:@"partial-keyboard-restore"];
  testKeyboardWriteFails=NO;dispatch_block_t keyboardRetry=testCallbacks.firstObject;[testCallbacks removeObjectAtIndex:0];keyboardRetry();
  requireSafety(finished,@"partial keyboard restore can be retried");[passed addObject:@"partial-keyboard-retry"];
+
+ resetScenario(NO);
+ [observer changed:[NSNotification notificationWithName:NSWorkspaceScreensDidSleepNotification object:nil]];
+ testDisplays[@2][@"online"]=@NO;
+ displayChanged(2,kCGDisplayRemoveFlag,(__bridge void *)observer);
+ beginBlanking(@[],0);
+ requireSafety(finished&&!hasDestructiveCommand(),@"confirmed unplug during screen sleep cancels the pending blank");
+ [passed addObject:@"confirmed-unplug-during-screen-sleep"];
+
+ resetScenario(YES);
+ [observer changed:[NSNotification notificationWithName:NSWorkspaceWillSleepNotification object:nil]];
+ testDisplays[@2][@"online"]=@NO;
+ displayChanged(2,kCGDisplayRemoveFlag,(__bridge void *)observer);
+ [observer changed:[NSNotification notificationWithName:NSWorkspaceScreensDidWakeNotification object:nil]];
+ requestExplicitFinish();
+ requireSafety(!finished&&testCommands.count==0,@"a screen-only wake cannot release a sleeping system");
+ [observer changed:[NSNotification notificationWithName:NSWorkspaceDidWakeNotification object:nil]];
+ requireSafety(finished&&!hasDestructiveCommand(),@"system wake completes the retained request");
+ [passed addObject:@"system-sleep-with-unplug-and-screen-wake"];
+
+ for(NSNumber *managed in @[@YES,@NO]){
+  resetScenario(YES);
+  savedBuiltins=@[];
+  NSDictionary *externalOnly=@{@"builtins":@[],@"keyboards":@[@{@"id":@99,@"brightness":@1,@"automatic":@YES}],@"armed":@YES,@"externalWasPresent":@YES};
+  [[NSJSONSerialization dataWithJSONObject:externalOnly options:0 error:nil]writeToFile:statePath atomically:YES];
+  testDisplays[@1][@"online"]=@NO;
+  testDisplays[@7]=[@{@"virtual":@YES,@"online":@YES,@"active":@YES,@"vendor":managed.boolValue?@0x5244:@1970170734,@"model":managed.boolValue?@0x4150:@1}mutableCopy];
+  displayChanged(7,kCGDisplayAddFlag,(__bridge void *)observer);
+  requireSafety(!finished&&testCommands.count==0,@"a virtual screen alone cannot release the deliberate blank");
+  testRecoveryFails=YES;
+  testDisplays[@2][@"online"]=@NO;
+  displayChanged(2,kCGDisplayRemoveFlag,(__bridge void *)observer);
+  for(NSUInteger step=0;step<8&&testCallbacks.count;step++){
+   dispatch_block_t pending=testCallbacks.firstObject;[testCallbacks removeObjectAtIndex:0];pending();
+  }
+  requireSafety(!finished&&testCallbacks.count==0&&testCommands.count==4&&[[NSFileManager defaultManager]fileExistsAtPath:statePath],@"four failed attempts preserve the owner and record");
+  for(NSUInteger event=0;event<6;event++)[observer changed:[NSNotification notificationWithName:NSApplicationDidChangeScreenParametersNotification object:nil]];
+  requireSafety(testCommands.count==4&&!testCallbacks.count,@"unchanged virtual-only topology cannot restart a recovery burst");
+  testRecoveryFails=NO;
+  [testDisplays removeObjectForKey:@7];
+  if(managed.boolValue)displayChanged(7,kCGDisplayRemoveFlag,(__bridge void *)observer);
+  else [observer changed:[NSNotification notificationWithName:NSApplicationDidChangeScreenParametersNotification object:nil]];
+  requireSafety(finished&&panelOnline(1)&&!hasDestructiveCommand()&&![[NSFileManager defaultManager]fileExistsAtPath:statePath],@"last virtual display leaving resumes the owned physical recovery");
+  [passed addObject:managed.boolValue?@"managed-virtual-exit-after-exhaustion":@"virtual-exit-on-appkit-notification"];
+ }
+ resetScenario(YES);
+ testDisplays[@1][@"online"]=@NO;testDisplays[@2][@"online"]=@NO;
+ testDisplays[@7]=[@{@"virtual":@YES,@"online":@YES,@"active":@YES,@"vendor":@0x5244,@"model":@0x4150}mutableCopy];
+ displayChanged(7,kCGDisplayAddFlag,(__bridge void *)observer);
+ [observer changed:[NSNotification notificationWithName:NSWorkspaceScreensDidWakeNotification object:nil]];
+ requireSafety(!restoreRequested&&!testCommands.count,@"virtual-only wake does not establish a physical unplug");
+ [testDisplays removeObjectForKey:@7];
+ displayChanged(7,kCGDisplayRemoveFlag,(__bridge void *)observer);
+ requireSafety(finished&&panelOnline(1)&&!hasDestructiveCommand(),@"physical absence is rechecked once the virtual-only desktop leaves");
+ [passed addObject:@"remote-session-masked-the-unplug-notification"];
+ resetScenario(YES);
+ testDisplays[@1][@"online"]=@NO;testDisplays[@2][@"online"]=@NO;
+ testDisplays[@7]=[@{@"virtual":@YES,@"online":@YES,@"active":@YES,@"vendor":@0x6161706c,@"model":@0x1234,@"serial":@0x6d767300}mutableCopy];
+ displayChanged(7,kCGDisplayAddFlag,(__bridge void *)observer);
+ [testDisplays removeObjectForKey:@7];testDisplays[@2][@"online"]=@YES;testDisplays[@2][@"asleep"]=@YES;
+ [observer changed:[NSNotification notificationWithName:NSApplicationDidChangeScreenParametersNotification object:nil]];
+ requireSafety(!finished&&!testCommands.count,@"virtual exit with the original sleeping AOC preserves the intentional blank");
+ [passed addObject:@"connected-dark-aoc-after-virtual-exit"];
+ resetScenario(YES);testDisplays[@2][@"online"]=@NO;testRecoveryFails=YES;
+ [observer changed:nil];
+ dispatch_block_t staleRetry=testCallbacks.firstObject;[testCallbacks removeObjectAtIndex:0];
+ requestExplicitFinish();
+ NSUInteger attemptsBeforeStale=testCommands.count;
+ staleRetry();beginBlanking(@[],0);
+ requireSafety(testCommands.count==attemptsBeforeStale&&testCallbacks.count==1,@"old retries and delayed blank cannot duplicate a new release");
+ testRecoveryFails=NO;
+ dispatch_block_t currentRetry=testCallbacks.firstObject;[testCallbacks removeObjectAtIndex:0];currentRetry();
+ requireSafety(finished&&!hasDestructiveCommand(),@"the current retry completes normally");
+ [passed addObject:@"explicit-release-invalidates-stale-work"];
  [[NSFileManager defaultManager]removeItemAtPath:directory error:nil];
  output(@{@"ok":@YES,@"cases":passed,@"safetyRegressionCases":@(passed.count),@"realDisplayWrites":@0});return 0;
 }

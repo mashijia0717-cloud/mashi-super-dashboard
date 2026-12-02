@@ -117,7 +117,15 @@ func anyPhysicalExternal() -> CGDirectDisplayID? {
     listAll().first { CGDisplayIsBuiltin($0) == 0 && !isVirtual($0) && CGDisplayIsOnline($0) != 0 }
 }
 
-func builtin() -> CGDirectDisplayID? { listAll().first { CGDisplayIsBuiltin($0) != 0 } }
+func builtin() -> CGDirectDisplayID? { listAll().first { CGDisplayIsBuiltin($0) == 1 } }
+
+func builtinReadyForRecovery(builtin: boolean_t, online: boolean_t, active: boolean_t, asleep: boolean_t) -> Bool {
+    builtin == 1 && online == 1 && active == 1 && asleep == 0
+}
+
+func builtinReadyForRecovery(_ id: CGDirectDisplayID) -> Bool {
+    builtinReadyForRecovery(builtin: CGDisplayIsBuiltin(id), online: CGDisplayIsOnline(id), active: CGDisplayIsActive(id), asleep: CGDisplayIsAsleep(id))
+}
 
 func isBuiltinDisabledWhileLidOpen() -> Bool {
     guard lidIsOpen(), let b = builtin() else { return false }
@@ -165,13 +173,11 @@ func restoreBuiltinIfNeeded(restoreBrightness:Bool=true, ownedBlankRecovery:Bool
     let wasOffline = CGDisplayIsOnline(id) == 0
     if wasOffline { try changeEnabled(id,true) }
     for _ in 0..<15 {
-        if CGDisplayIsOnline(id) != 0 && CGDisplayIsActive(id) != 0 { break }
+        if builtinReadyForRecovery(id) { break }
         usleep(100_000)
     }
-    if !restoreBrightness {
-        guard CGDisplayIsOnline(id) != 0, CGDisplayIsActive(id) != 0 else {throw NSError(domain:"内屏尚不可用",code:1)}
-        return
-    }
+    guard builtinReadyForRecovery(id) else { throw layoutError("内屏尚不可用，保留恢复状态") }
+    if !restoreBrightness { return }
     var currentBrightness: Double? = nil
     for _ in 0..<(wasOffline ? 8 : 3) {
         if let v = readBuiltinBrightnessValue() {
@@ -197,12 +203,13 @@ func restoreBuiltinIfNeeded(restoreBrightness:Bool=true, ownedBlankRecovery:Bool
     } else {
         throw NSError(domain:"内屏亮度读取失败，保留恢复状态",code:1)
     }
-    guard CGDisplayIsOnline(id) != 0, CGDisplayIsActive(id) != 0 else { throw NSError(domain:"内屏尚不可用，保留恢复状态",code:1) }
+    guard builtinReadyForRecovery(id) else { throw layoutError("内屏尚不可用，保留恢复状态") }
     try? FileManager.default.removeItem(at:ownedBuiltinURL)
 }
 
 func changeEnabled(_ id:CGDirectDisplayID,_ enable:Bool) throws {
-    if (CGDisplayIsOnline(id) != 0) == enable { return }
+    let expectedOnline: boolean_t = enable ? 1 : 0
+    if CGDisplayIsOnline(id) == expectedOnline { return }
     guard let h=sky,let sym=dlsym(h,"CGSConfigureDisplayEnabled") else { throw NSError(domain:"内屏开关接口不可用",code:1) }
     if !enable && listAll().filter({ CGDisplayIsOnline($0) != 0 && !isVirtual($0) }).count < 2 { throw NSError(domain:"不能关闭最后一块物理屏幕",code:1) }
     if !enable && CGDisplayIsBuiltin(id) != 0 && (!hasUsableExternal() || external().map { CGDisplayIsActive($0) != 0 && CGDisplayIsAsleep($0) == 0 } != true) { throw NSError(domain:"没有可用的外接屏，保留内建显示器",code:1) }
@@ -215,7 +222,8 @@ func changeEnabled(_ id:CGDirectDisplayID,_ enable:Bool) throws {
     if rc != .success { CGCancelDisplayConfiguration(c);throw NSError(domain:"屏幕开关失败",code:Int(rc.rawValue)) }
     if !enable && !hasUsableExternal() {CGCancelDisplayConfiguration(c);throw NSError(domain:"提交前外屏已失效",code:1)}
     let done=CGCompleteDisplayConfiguration(c,.forSession)
-    for _ in 0..<25 { if (CGDisplayIsOnline(id) != 0)==enable { return }; usleep(100000) }
+    guard done == .success else { throw NSError(domain:"屏幕开关未提交",code:Int(done.rawValue)) }
+    for _ in 0..<25 { if CGDisplayIsOnline(id)==expectedOnline { return }; usleep(100000) }
     throw NSError(domain:"屏幕开关未生效",code:Int(done.rawValue))
 }
 
@@ -233,7 +241,12 @@ func resolveMode(_ id:CGDirectDisplayID,_ s:ScreenSpec) -> CGDisplayMode? {
         ?? matching.max { $0.refreshRate < $1.refreshRate }
 }
 func load() -> Layout? { guard let d=try? Data(contentsOf:stateURL) else { return nil }; return try? JSONDecoder().decode(Layout.self,from:d) }
-func save(_ layout:Layout) throws { try FileManager.default.createDirectory(at:stateURL.deletingLastPathComponent(),withIntermediateDirectories:true); try JSONEncoder().encode(layout).write(to:stateURL,options:.atomic) }
+func sanitizedForSave(_ layout: Layout) -> Layout {
+    var copy = layout
+    for index in copy.screens.indices { copy.screens[index].id = nil }
+    return copy
+}
+func save(_ layout:Layout) throws { try FileManager.default.createDirectory(at:stateURL.deletingLastPathComponent(),withIntermediateDirectories:true); try JSONEncoder().encode(sanitizedForSave(layout)).write(to:stateURL,options:.atomic) }
 func matches(_ l:Layout, allowNegotiatedRefreshRate: Bool = false) -> Bool {
     if let b=builtin(),(CGDisplayIsOnline(b) != 0) != l.internalOn { return false }
     if let e=external(),(CGDisplayIsInMirrorSet(e) != 0) != l.mirror { return false }
@@ -247,13 +260,14 @@ func matches(_ l:Layout, allowNegotiatedRefreshRate: Bool = false) -> Bool {
 }
 @discardableResult func run(_ path:String,_ args:[String]) -> Bool { let p=Process();p.executableURL=URL(fileURLWithPath:path);p.arguments=args;p.standardOutput=FileHandle.nullDevice;p.standardError=FileHandle.nullDevice;do {try p.run();p.waitUntilExit();return p.terminationStatus==0} catch {return false} }
 
-func apply(_ layout:Layout, persist:Bool, automaticReconcile:Bool = false) throws {
+@discardableResult
+func apply(_ layout:Layout, persist:Bool, automaticReconcile:Bool = false, allowNegotiatedPresetRate:Bool = false) throws -> Layout? {
     guard let e=external(), CGDisplayIsOnline(e) != 0 else {
         if anyPhysicalExternal() == nil && FileManager.default.fileExists(atPath:ownedBuiltinURL.path) { try? restoreBuiltinIfNeeded() }
         throw NSError(domain:"未连接 AG275UXM",code:1)
     }
     guard CGDisplayIsAsleep(e) == 0 else { throw NSError(domain:"屏幕正在休眠，未操作",code:1) }
-    if matches(layout, allowNegotiatedRefreshRate: automaticReconcile) { if persist { try save(layout) };return }
+    if matches(layout, allowNegotiatedRefreshRate: automaticReconcile) { if persist { try save(layout) };return nil }
     if layout.internalOn {
         guard let b=builtin() else { throw NSError(domain:"未找到内置屏，请打开电脑上盖",code:1) }
         if CGDisplayIsOnline(b) == 0 && !lidIsOpen() { throw layoutError("请先打开上盖") }
@@ -268,16 +282,38 @@ func apply(_ layout:Layout, persist:Bool, automaticReconcile:Bool = false) throw
         let result=CGCompleteDisplayConfiguration(c,.forSession)
         for _ in 0..<20 {
             if CGDisplayMirrorsDisplay(b)==e {
-                var actual=layout;actual.screens=[spec(e),spec(b)].compactMap{$0};if persist {try save(actual)};return
+                var actual=layout;actual.screens=[spec(e),spec(b)].compactMap{$0};if persist {try save(actual)};return nil
             };usleep(100000)
         }
         throw NSError(domain:"镜像配置未生效",code:Int(result.rawValue))
     }
     var resolved:[(CGDirectDisplayID,ScreenSpec,CGDisplayMode)]=[]
     for s in layout.screens {
-        guard let id=(s.builtin ? builtin() : external()),let m=resolveMode(id,s) else { throw NSError(domain:"预设模式当前不可用，请重新选择",code:1) }
-        resolved.append((id,s,m))
+        guard let id=(s.builtin ? builtin() : external()) else { throw NSError(domain:"预设模式当前不可用，请重新选择",code:1) }
+        if let m = resolveMode(id, s) {
+            resolved.append((id, s, m))
+        } else if automaticReconcile, let fallbackMode = CGDisplayCopyDisplayMode(id), fallbackMode.width > 1, fallbackMode.height > 1 {
+            var fallbackSpec = s
+            fallbackSpec.width = fallbackMode.width
+            fallbackSpec.height = fallbackMode.height
+            fallbackSpec.pixelWidth = fallbackMode.pixelWidth
+            fallbackSpec.hz = fallbackMode.refreshRate
+            resolved.append((id, fallbackSpec, fallbackMode))
+        } else {
+            throw NSError(domain:"预设模式当前不可用，请重新选择",code:1)
+        }
     }
+    if !layout.mirror,
+       let originalExternal = layout.screens.first(where: { !$0.builtin }),
+       let extIndex = resolved.firstIndex(where: { !$0.1.builtin }),
+       resolved[extIndex].1.width != originalExternal.width {
+        let externalSpec = resolved[extIndex].1
+        for idx in resolved.indices where resolved[idx].1.builtin && resolved[idx].1.x >= originalExternal.x + Int32(originalExternal.width) {
+            resolved[idx].1.x = externalSpec.x + Int32(externalSpec.width)
+        }
+    }
+    var expectedLayout = layout
+    expectedLayout.screens = resolved.map(\.1)
     let priorBuiltinBrightness: Double? = {
         if let existing = (try? Data(contentsOf: ownedBuiltinURL)).flatMap({ try? JSONSerialization.jsonObject(with: $0) as? [String: Any] })?["brightness"] as? Double,
            existing.isFinite, existing > 0.05 {
@@ -302,7 +338,7 @@ func apply(_ layout:Layout, persist:Bool, automaticReconcile:Bool = false) throw
 
     // Wait briefly for the external display to remain active/awake after mode change before disabling builtin.
     var disabledBuiltin = false
-    if !layout.internalOn, let b=builtin() {
+    if !layout.internalOn, let b=builtin(), CGDisplayIsOnline(b) != 0 {
         for _ in 0..<8 {
             if external() == e && hasUsableExternal() && CGDisplayIsActive(e) != 0 && CGDisplayIsAsleep(e) == 0 { break }
             usleep(80_000)
@@ -317,11 +353,24 @@ func apply(_ layout:Layout, persist:Bool, automaticReconcile:Bool = false) throw
     }
     for _ in 0..<15 {
         if !hasUsableExternal() {try restoreBuiltinIfNeeded();throw NSError(domain:"验证期间外屏失效，已恢复内屏",code:1)}
-        if matches(layout, allowNegotiatedRefreshRate: automaticReconcile) { if persist { try save(layout) };return }
+        if matches(expectedLayout, allowNegotiatedRefreshRate: automaticReconcile) { if persist { try save(expectedLayout) };return nil }
         usleep(100000)
     }
+    if allowNegotiatedPresetRate, external() == e, hasUsableExternal(), CGDisplayIsActive(e) != 0,
+       let actual = try? activeLayout(layout.name), matchesNegotiatedPresetLayout(layout, actual, externalID: e) {
+        if persist { try save(actual) }
+        return actual
+    }
+    if automaticReconcile, external() == e, hasUsableExternal(), CGDisplayIsActive(e) != 0,
+       (CGDisplayIsInMirrorSet(e) != 0) == layout.mirror {
+        let builtinMatches: Bool = {
+            guard let b = builtin() else { return !layout.internalOn }
+            return layout.internalOn ? (CGDisplayIsOnline(b) != 0 && CGDisplayIsActive(b) != 0) : (CGDisplayIsOnline(b) == 0)
+        }()
+        if builtinMatches { return nil }
+    }
     if layout.mirror,let b=builtin(),CGDisplayIsActive(b) != 0,CGDisplayMirrorsDisplay(b)==e {
-        var actual=layout; actual.screens=[spec(e),spec(b)].compactMap{$0}; if persist {try save(actual)};return
+        var actual=layout; actual.screens=[spec(e),spec(b)].compactMap{$0}; if persist {try save(actual)};return nil
     }
     if disabledBuiltin && !hasUsableExternal() {
         try? restoreBuiltinIfNeeded()
@@ -389,6 +438,77 @@ func desktopMatches(_ wanted: Layout, _ actual: Layout) -> Bool {
     sameScreens(wanted, actual) && wanted.internalOn == actual.internalOn && wanted.mirror == actual.mirror && wanted.screens.allSatisfy { requested in
         actual.screens.contains { sameScreen(requested, $0) && sameMode(requested, $0) && (wanted.mirror || (requested.x == $0.x && requested.y == $0.y)) }
     }
+}
+
+func samePhysicalScreenIdentity(_ left: ScreenSpec, _ right: ScreenSpec, externalVendor: UInt32 = 0) -> Bool {
+    guard left.builtin == right.builtin,
+          left.id == nil || right.id == nil || left.id == right.id else { return false }
+    if left.serial == right.serial { return true }
+    return !left.builtin && externalVendor == 0x05E3
+        && (left.serial == 1010101 || left.serial == 0)
+        && (right.serial == 1010101 || right.serial == 0)
+}
+
+func savedLayoutSkipReason(_ saved: Layout, actual: Layout, externalID: CGDirectDisplayID, externalVendor: UInt32 = 0, lidOpen: Bool, layoutOnly: Bool) -> String? {
+    let savedExternals = saved.screens.filter { !$0.builtin }
+    let onlineExternals = actual.screens.filter { !$0.builtin }
+    guard savedExternals.count == 1, onlineExternals.count == 1,
+          onlineExternals[0].id == externalID,
+          saved.screens.filter(\.builtin).count == (saved.internalOn ? 1 : 0),
+          !saved.mirror || saved.internalOn else { return "unrecognized-layout" }
+    let savedSerial = savedExternals[0].serial
+    let liveSerial = onlineExternals[0].serial
+    let sameExternal = savedSerial == liveSerial
+        || (externalVendor == 0x05E3 && (savedSerial == 1010101 || savedSerial == 0) && (liveSerial == 1010101 || liveSerial == 0))
+    guard sameExternal else { return "unrecognized-layout" }
+    if saved.internalOn && !lidOpen { return "lid-closed" }
+    if layoutOnly && saved.internalOn == actual.internalOn && saved.mirror == actual.mirror { return "layout-already-matches" }
+    return nil
+}
+
+func matchesNegotiatedPresetLayout(_ wanted: Layout, _ actual: Layout, externalID: CGDirectDisplayID) -> Bool {
+    let actualExternals = actual.screens.filter { !$0.builtin }
+    guard wanted.internalOn == actual.internalOn,
+          wanted.mirror == actual.mirror,
+          wanted.screens.count == actual.screens.count,
+          actualExternals.count == 1,
+          actualExternals[0].id == externalID,
+          actual.screens.allSatisfy({ $0.hz.isFinite && $0.hz > 0 }) else { return false }
+    var negotiated = wanted
+    for index in negotiated.screens.indices {
+        let req = negotiated.screens[index]
+        let matched = actual.screens.filter { act in
+            act.builtin == req.builtin && (req.builtin || act.serial == req.serial) && (req.id == nil || act.id == req.id)
+        }
+        guard matched.count == 1 else { return false }
+        negotiated.screens[index].id = matched[0].id
+        negotiated.screens[index].hz = matched[0].hz
+    }
+    return desktopMatches(negotiated, actual)
+}
+
+func matchesNegotiatedExternalOnlyPreset(_ wanted: Layout, _ actual: Layout, externalID: CGDirectDisplayID) -> Bool {
+    !wanted.internalOn && !wanted.mirror && matchesNegotiatedPresetLayout(wanted, actual, externalID: externalID)
+}
+
+func confirmedLayout(for trial: PendingLayout, actual: Layout, externalVendor: UInt32 = 0) -> Layout? {
+    guard let proposed = trial.proposed else { return nil }
+    if trial.modeOnly == true {
+        return desktopMatches(proposed, actual) ? proposed : nil
+    }
+    guard proposed.internalOn == actual.internalOn,
+          proposed.mirror == actual.mirror,
+          proposed.screens.count == actual.screens.count,
+          actual.screens.allSatisfy({ $0.width > 1 && $0.height > 1 && $0.hz.isFinite && $0.hz > 0 }),
+          proposed.screens.allSatisfy({ req in
+              actual.screens.filter({ samePhysicalScreenIdentity(req, $0, externalVendor: externalVendor) }).count == 1
+          }),
+          actual.screens.allSatisfy({ act in
+              proposed.screens.filter({ samePhysicalScreenIdentity($0, act, externalVendor: externalVendor) }).count == 1
+          }) else { return nil }
+    var confirmed = actual
+    confirmed.name = proposed.name
+    return confirmed
 }
 
 func applyActiveModes(_ layout: Layout) throws {
@@ -555,6 +675,121 @@ if op == "--layout-regression" {
         precondition(sameScreens(original, replacement))
         replacement.screens.append(replacement.screens[0]); precondition(!sameScreens(original, replacement))
         cases.append("temporary-identities-legacy-presets-and-topology-loss")
+
+        let aoc = ScreenSpec(id: 2, serial: 1010101, builtin: false, width: 1920, height: 1080, pixelWidth: 3840, hz: 60, x: 0, y: 0)
+        let extended = Layout(name: "双屏扩展", internalOn: true, mirror: false, screens: [aoc, screen])
+        let readback = Layout(name: "外接专注", internalOn: false, mirror: false, screens: [aoc])
+        var preference = readback
+        preference.screens[0].hz = 165
+        precondition(!desktopMatches(preference, readback))
+        precondition(matchesNegotiatedExternalOnlyPreset(preference, readback, externalID: 2))
+        cases.append("external-only-165-request-negotiates-60")
+
+        var unexpected = readback
+        unexpected.screens[0].id = 99
+        precondition(!matchesNegotiatedExternalOnlyPreset(preference, unexpected, externalID: 2))
+        unexpected = readback; unexpected.screens[0].serial = 123
+        precondition(!matchesNegotiatedExternalOnlyPreset(preference, unexpected, externalID: 2))
+        unexpected = readback; unexpected.screens[0].pixelWidth = 1920
+        precondition(!matchesNegotiatedExternalOnlyPreset(preference, unexpected, externalID: 2))
+        unexpected = readback; unexpected.screens[0].width = 2560
+        precondition(!matchesNegotiatedExternalOnlyPreset(preference, unexpected, externalID: 2))
+        unexpected = readback; unexpected.screens[0].x = 20
+        precondition(!matchesNegotiatedExternalOnlyPreset(preference, unexpected, externalID: 2))
+        unexpected = readback; unexpected.screens[0].hz = 0
+        precondition(!matchesNegotiatedExternalOnlyPreset(preference, unexpected, externalID: 2))
+        unexpected = readback; unexpected.mirror = true
+        precondition(!matchesNegotiatedExternalOnlyPreset(preference, unexpected, externalID: 2))
+        precondition(!matchesNegotiatedExternalOnlyPreset(preference, extended, externalID: 2))
+        cases.append("negotiated-rate-still-requires-exact-screen-and-layout")
+
+        current = extended
+        saved = nil
+        func startExternalOnlyTrial() throws -> PendingLayout {
+            try store.start(before: current, modeOnly: false, arm: { _ in actions.append("arm") }, change: {
+                current = readback
+                guard matchesNegotiatedExternalOnlyPreset(preference, current, externalID: 2) else { throw layoutError("读回失败") }
+                return current
+            }, restore: restore)
+        }
+        let accepted = try startExternalOnlyTrial()
+        precondition(accepted.expires == clock + 15 && accepted.proposed == readback && saved == nil)
+        clock += 10
+        try store.finish(token: accepted.token, keep: true, automatic: false, restore: restore) {
+            guard let proposed = $0.proposed, desktopMatches(proposed, current) else { throw layoutError("确认前屏幕配置已变化") }
+            saved = proposed
+        }
+        precondition(saved == readback)
+        current = extended
+        let expired = try startExternalOnlyTrial()
+        clock += 16
+        try finish(expired, keep: false, automatic: true)
+        precondition(current == extended && saved == readback)
+        cases.append("confirm-negotiated-rate-and-restore-original-on-timeout")
+        let savedURL = folder.appendingPathComponent("layout.json")
+        try JSONEncoder().encode(extended).write(to: savedURL)
+        let persisted = try JSONDecoder().decode(Layout.self, from: Data(contentsOf: savedURL))
+        var reconnected = readback
+        reconnected.screens[0].id = 42
+        precondition(savedLayoutSkipReason(persisted, actual: reconnected, externalID: 42, lidOpen: true, layoutOnly: true) == nil)
+        precondition(savedLayoutSkipReason(persisted, actual: reconnected, externalID: 42, lidOpen: true, layoutOnly: false) == nil)
+        precondition(savedLayoutSkipReason(readback, actual: extended, externalID: 2, lidOpen: true, layoutOnly: true) == nil)
+        var mirrored = extended
+        mirrored.mirror = true
+        precondition(savedLayoutSkipReason(mirrored, actual: extended, externalID: 2, lidOpen: true, layoutOnly: true) == nil)
+        cases.append("saved-single-dual-and-mirror-restored-after-reconnect-or-wake")
+
+        reconnected.screens[0].hz = 24
+        reconnected.screens[0].pixelWidth = 1920
+        precondition(savedLayoutSkipReason(readback, actual: reconnected, externalID: 42, lidOpen: true, layoutOnly: true) == "layout-already-matches")
+        precondition(savedLayoutSkipReason(persisted, actual: reconnected, externalID: 42, lidOpen: false, layoutOnly: true) == "lid-closed")
+        cases.append("relaunch-keeps-remote-mode-and-closed-lid")
+
+        reconnected.screens[0].serial = 1024
+        precondition(savedLayoutSkipReason(persisted, actual: reconnected, externalID: 42, lidOpen: true, layoutOnly: false) == "unrecognized-layout")
+        reconnected.screens[0].serial = aoc.serial
+        reconnected.screens.append(unexpected.screens[0])
+        precondition(savedLayoutSkipReason(persisted, actual: reconnected, externalID: 42, lidOpen: true, layoutOnly: false) == "unrecognized-layout")
+        cases.append("saved-layout-ignores-a-different-or-additional-monitor")
+
+        var dualPref = extended
+        dualPref.screens[0].hz = 165
+        dualPref.screens[1].hz = 120
+        precondition(matchesNegotiatedPresetLayout(dualPref, extended, externalID: 2))
+        var badDual = extended
+        badDual.screens[0].id = 99
+        precondition(!matchesNegotiatedPresetLayout(dualPref, badDual, externalID: 2))
+        badDual = extended; badDual.screens[0].serial = 123
+        precondition(!matchesNegotiatedPresetLayout(dualPref, badDual, externalID: 2))
+        badDual = extended; badDual.screens[1].x = 20
+        precondition(!matchesNegotiatedPresetLayout(dualPref, badDual, externalID: 2))
+        cases.append("dual-preset-negotiated-rate-and-strict-identity")
+
+        let layoutTrial = PendingLayout(token: "t", layout: readback, modeOnly: false, proposed: extended, expires: clock + 15)
+        var remoteAdjusted = extended
+        remoteAdjusted.screens[0].width = 1280
+        remoteAdjusted.screens[0].height = 720
+        remoteAdjusted.screens[0].pixelWidth = 1280
+        remoteAdjusted.screens[0].hz = 60
+        let confirmedRemote = confirmedLayout(for: layoutTrial, actual: remoteAdjusted, externalVendor: 0x05E3)
+        precondition(confirmedRemote == remoteAdjusted)
+        precondition(confirmedRemote.map { sanitizedForSave($0).screens.allSatisfy { $0.id == nil } } == true)
+        var swappedMonitor = remoteAdjusted
+        swappedMonitor.screens[0].serial = 1024
+        precondition(confirmedLayout(for: layoutTrial, actual: swappedMonitor, externalVendor: 0) == nil)
+        var changedMode = remoteAdjusted
+        changedMode.mirror = true
+        precondition(confirmedLayout(for: layoutTrial, actual: changedMode, externalVendor: 0x05E3) == nil)
+        precondition(confirmedLayout(for: layoutTrial, actual: readback, externalVendor: 0x05E3) == nil)
+        cases.append("layout-trial-confirms-remote-mode-and-strips-temporary-ids")
+
+        var hdmiAOC = reconnected
+        hdmiAOC.screens = [aoc]
+        hdmiAOC.screens[0].id = 42
+        hdmiAOC.screens[0].serial = 0
+        precondition(savedLayoutSkipReason(persisted, actual: hdmiAOC, externalID: 42, externalVendor: 0x05E3, lidOpen: true, layoutOnly: true) == nil)
+        precondition(savedLayoutSkipReason(persisted, actual: hdmiAOC, externalID: 42, externalVendor: 0, lidOpen: true, layoutOnly: true) == "unrecognized-layout")
+        cases.append("aoc-vendor-handles-hdmi-dp-serial-difference")
         output(["ok": true, "cases": cases, "realDisplayWrites": 0]); exit(0)
     } catch { fail(error.localizedDescription) }
 }
@@ -596,7 +831,11 @@ if op == "--lifecycle-regression" {
         precondition(challenger >= 0 && flock(challenger,LOCK_EX|LOCK_NB) != 0)
         close(challenger); flock(lease,LOCK_UN); close(lease)
     } catch { fail(error.localizedDescription) }
-    output(["ok":true,"cases":cases.map { $0.0 } + ["invalid-external-mode-never-disables-builtin","ferry-virtual-never-blocks-builtin-recovery","active-native-lock-exclusion","partial-record-preserved","layout-lease-prevents-blank-start"],"realDisplayWrites":0]);exit(0)
+    precondition(builtinReadyForRecovery(builtin:1,online:1,active:1,asleep:0))
+    precondition(!builtinReadyForRecovery(builtin:.max,online:.max,active:.max,asleep:0))
+    precondition(!builtinReadyForRecovery(builtin:0,online:1,active:1,asleep:0))
+    precondition(!builtinReadyForRecovery(builtin:1,online:1,active:1,asleep:1))
+    output(["ok":true,"cases":cases.map { $0.0 } + ["invalid-external-mode-never-disables-builtin","ferry-virtual-never-blocks-builtin-recovery","active-native-lock-exclusion","partial-record-preserved","layout-lease-prevents-blank-start","only-a-confirmed-awake-builtin-completes-recovery"],"realDisplayWrites":0]);exit(0)
 }
 if op=="--self-test" || op=="--safety-regression" {
     let internalScreen=DisplayAvailability(builtin:true,online:true,active:true,asleep:false)
@@ -738,9 +977,13 @@ if op == "reconcile" || op == "safety-recover" {
 do {
     if ["confirm", "rollback-now", "rollback"].contains(op), args.count == 3 {
         try trials.finish(token: args[2], keep: op == "confirm", automatic: op == "rollback", restore: restoreTrial) { trial in
-            guard let proposed = trial.proposed else { return }
-            guard desktopMatches(proposed, try activeLayout(proposed.name)) else { throw layoutError("确认前屏幕配置已变化") }
-            if proposed.screens.contains(where: { !$0.builtin && ($0.serial == 1010101 || external() != nil) }) { try save(proposed) }
+            guard trial.proposed != nil else { return }
+            let actual = try activeLayout(trial.proposed!.name)
+            let vendor = external().map { CGDisplayVendorNumber($0) } ?? 0
+            guard let confirmed = confirmedLayout(for: trial, actual: actual, externalVendor: vendor) else {
+                throw layoutError("确认前屏幕配置已变化")
+            }
+            if confirmed.screens.contains(where: { !$0.builtin && ($0.serial == 1010101 || external() != nil) }) { try save(confirmed) }
         }
     } else if op=="safety-recover" {
         guard FileManager.default.fileExists(atPath:ownedBuiltinURL.path) else {output(["ok":true,"skipped":"no-owned-state"]);exit(0)}
@@ -749,22 +992,38 @@ do {
     } else if op=="recover-builtin" {
         try restoreBuiltinIfNeeded(restoreBrightness:!args.contains("--enable-only"),ownedBlankRecovery:args.contains("--owned-blank-recovery") || isBuiltinDisabledWhileLidOpen())
     } else if op=="reconcile" {
-        if let trial = try trials.read(), (trial.expires ?? 0) > Date().timeIntervalSince1970, external() != nil { output(["ok":true,"skipped":"layout-trial"]); exit(0) }
-        if external()==nil {
+        guard let monitor = external() else {
             if anyPhysicalExternal() == nil && FileManager.default.fileExists(atPath:ownedBuiltinURL.path) {
                 try restoreBuiltinIfNeeded(ownedBlankRecovery: removedOwnedExternal || isBuiltinDisabledWhileLidOpen())
             }
             output(["ok":true,"skipped":"external-disconnected"]);exit(0)
         }
-        if let e=external(),CGDisplayIsAsleep(e) != 0 {output(["ok":true,"skipped":"asleep"]);exit(0)}
-        if let layout=load() {try apply(layout,persist:false,automaticReconcile:true)}
+        do {
+            if let trial = try trials.read() {
+                if (trial.expires ?? 0) + 5 > Date().timeIntervalSince1970 {
+                    output(["ok":true,"skipped":"layout-trial"]); exit(0)
+                }
+                try? FileManager.default.removeItem(at: trials.url)
+            }
+        } catch {
+            try? FileManager.default.removeItem(at: trials.url)
+        }
+        if CGDisplayIsAsleep(monitor) != 0 {output(["ok":true,"skipped":"asleep"]);exit(0)}
+        if let layout = load() {
+            let actual = try activeLayout(layout.name)
+            if let reason = savedLayoutSkipReason(layout, actual: actual, externalID: monitor, externalVendor: CGDisplayVendorNumber(monitor), lidOpen: lidIsOpen(), layoutOnly: !args.contains("--restore-modes")) {
+                output(["ok":true,"skipped":reason]);exit(0)
+            }
+            guard external() == monitor else { throw layoutError("恢复前外屏已变化") }
+            try apply(layout, persist: false, automaticReconcile: true)
+        }
     } else if op=="preset",args.count==3,["外接专注","双屏扩展","双屏镜像","省电办公"].contains(args[2]) {
         let old=load()
-        do {try apply(try preset(args[2]),persist:true)} catch {if let old {try? apply(old,persist:false)};throw error}
+        do {_ = try apply(try preset(args[2]),persist:true,allowNegotiatedPresetRate:true)} catch {if let old {_ = try? apply(old,persist:false)};throw error}
     } else if op == "apply", args.count == 3 {
         let layout = try JSONDecoder().decode(Layout.self, from: Data(args[2].utf8))
         let old = load()
-        do { try apply(layout, persist: true) } catch { if let old { try? apply(old, persist: false) }; throw error }
+        do { try apply(layout, persist: true) } catch { if let old { _ = try? apply(old, persist: false) }; throw error }
     } else if ["guarded-mode", "guarded-preset", "guarded-apply"].contains(op), args.count == 3 {
         let before = try activeLayout(load()?.name ?? "原显示配置")
         let requested = op == "guarded-preset" ? nil : try JSONDecoder().decode(Layout.self, from: Data(args[2].utf8))
@@ -789,7 +1048,11 @@ do {
             try process.run()
         }, change: {
             let layout = try requested ?? preset(args[2])
-            if modeOnly { try applyActiveModes(layout) } else { try apply(layout, persist: false) }
+            if modeOnly {
+                try applyActiveModes(layout)
+            } else if let verified = try apply(layout, persist: false, allowNegotiatedPresetRate: op == "guarded-preset") {
+                return verified
+            }
             return try activeLayout(layout.name)
         }, restore: restoreTrial)
         output(["ok": true, "token": trial.token, "expires": trial.expires ?? 0]); exit(0)

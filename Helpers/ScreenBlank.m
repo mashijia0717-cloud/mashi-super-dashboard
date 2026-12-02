@@ -28,6 +28,9 @@ static NSPoint blankMouseOrigin;
 static BOOL mouseOriginRecorded = NO;
 static NSArray *savedBuiltins;
 static BOOL systemSleeping=NO, restoring=NO, restoreRequested=NO;
+static BOOL screenSleepBeforeBlank=NO;
+typedef NS_ENUM(NSUInteger, PanelAvailability) { PanelUnknown, PanelNone, PanelVirtualOnly, PanelPhysical };
+static PanelAvailability lastRecoveryPanels=PanelUnknown;
 static NSUInteger operationGeneration=0, restoreAttempts=0;
 static CGDirectDisplayID blankExternalID=0;
 static atomic_bool removalObserved;
@@ -41,9 +44,11 @@ static RDTopology screenTopology(void) {
  RDTopology snapshot=RDTopologyCreate(true);
  for(NSNumber *number in testDisplays){
   NSDictionary *row=testDisplays[number];RDDisplay display={0};display.id=number.unsignedIntValue;
+  if(![row[@"online"]boolValue])continue;
   display.vendor=[row[@"vendor"]unsignedIntValue];display.model=[row[@"model"]unsignedIntValue];display.serial=[row[@"serial"]unsignedIntValue];
   display.boundWidth=1920;display.boundHeight=1080;
   if([row[@"builtin"]boolValue])display.flags|=RD_BUILTIN;
+  if([row[@"virtual"]boolValue])display.flags|=RD_VIRTUAL;
   if([row[@"online"]boolValue])display.flags|=RD_ONLINE;
   if([row[@"active"]boolValue])display.flags|=RD_ACTIVE;
   if([row[@"asleep"]boolValue])display.flags|=RD_ASLEEP;
@@ -51,14 +56,39 @@ static RDTopology screenTopology(void) {
  }
  return snapshot;
 }
+static PanelAvailability panelAvailability(RDTopology topology){
+ if(!topology.valid)return PanelUnknown;
+ BOOL hasVirtual=topology.managedCount>0;
+ for(uint32_t index=0;index<topology.physicalCount;index++){
+  uint32_t flags=topology.physical[index].flags;
+  if(!(flags&RD_ONLINE))continue;
+  if(!(flags&RD_VIRTUAL))return PanelPhysical;
+  hasVirtual=YES;
+ }
+ return hasVirtual?PanelVirtualOnly:PanelNone;
+}
+static BOOL processTopologyEvent(RDEvent event,CGDirectDisplayID display){
+ RDTopology current=screenTopology();
+ PanelAvailability previous=panelAvailability(topologyGate.previous);
+ BOOL process=RDTopologyShouldProcess(&topologyGate,current,event,display);
+ PanelAvailability now=panelAvailability(current);
+ if(powerIssued&&externalWasPresent&&previous==PanelVirtualOnly&&(now==PanelNone||now==PanelPhysical))process=YES;
+ if(restoreRequested&&current.valid){
+  BOOL virtualEnded=lastRecoveryPanels==PanelVirtualOnly&&now!=PanelVirtualOnly;
+  BOOL physicalReturned=lastRecoveryPanels==PanelNone&&now==PanelPhysical;
+  lastRecoveryPanels=now;
+  if(virtualEnded||physicalReturned){restoreAttempts=0;return YES;}
+ }
+ return process;
+}
 typedef CGError (*DisplayList)(uint32_t,CGDirectDisplayID *,uint32_t *);
 typedef int (*GetBrightness)(CGDirectDisplayID,float *);
 typedef int (*SetBrightness)(CGDirectDisplayID,float);
 static GetBrightness getBrightness;
 static SetBrightness setBrightness;
-static BOOL panelOnline(CGDirectDisplayID display){return testing?[testDisplays[@(display)][@"online"]boolValue]:CGDisplayIsOnline(display);}
-static BOOL panelBuiltin(CGDirectDisplayID display){return testing?[testDisplays[@(display)][@"builtin"]boolValue]:CGDisplayIsBuiltin(display);}
-static BOOL panelActive(CGDirectDisplayID display){return testing?[testDisplays[@(display)][@"active"]boolValue]:CGDisplayIsActive(display);}
+static BOOL panelOnline(CGDirectDisplayID display){return testing?[testDisplays[@(display)][@"online"]boolValue]:CGDisplayIsOnline(display)==1;}
+static BOOL panelBuiltin(CGDirectDisplayID display){return testing?[testDisplays[@(display)][@"builtin"]boolValue]:CGDisplayIsBuiltin(display)==1;}
+static BOOL panelActive(CGDirectDisplayID display){return testing?[testDisplays[@(display)][@"active"]boolValue]:CGDisplayIsActive(display)==1;}
 static BOOL panelAsleep(CGDirectDisplayID display){return testing?[testDisplays[@(display)][@"asleep"]boolValue]:CGDisplayIsAsleep(display);}
 static uint32_t panelSerial(CGDirectDisplayID display){return testing?[testDisplays[@(display)][@"serial"]unsignedIntValue]:CGDisplaySerialNumber(display);}
 static uint32_t panelVendor(CGDirectDisplayID display){return testing?[testDisplays[@(display)][@"vendor"]unsignedIntValue]:CGDisplayVendorNumber(display);}
@@ -111,7 +141,10 @@ static BOOL command(NSString *path,NSArray *arguments){
   [testCommands addObject:@{@"command":path.lastPathComponent,@"arguments":arguments}];
   if([arguments containsObject:@"recover-builtin"]){
    if(testRecoveryFails)return NO;
-   for(NSNumber *number in testDisplays)if(panelBuiltin(number.unsignedIntValue))testDisplays[number][@"online"]=@YES;
+   for(NSNumber *number in testDisplays)if(panelBuiltin(number.unsignedIntValue)){
+    testDisplays[number][@"online"]=@YES;testDisplays[number][@"active"]=@YES;return YES;
+   }
+   return NO;
   }
   return YES;
  }
@@ -142,7 +175,7 @@ static NSArray *builtinSnapshot(void){
  return out;
 }
 static BOOL darkenBuiltins(void){
- if(finished||restoreRequested||systemSleeping||!lidOpen()||(externalWasPresent&&(atomic_load(&removalObserved)||externalDisconnected||!externalOnline())))return NO;
+ if(finished||restoreRequested||systemSleeping||screenSleepBeforeBlank||!lidOpen()||(externalWasPresent&&(atomic_load(&removalObserved)||externalDisconnected||!externalOnline())))return NO;
  BOOL ok=YES;
  for(NSNumber *n in allDisplays())if(panelBuiltin(n.unsignedIntValue)&&panelOnline(n.unsignedIntValue)){
   float value=-1;
@@ -226,11 +259,14 @@ static BOOL restoreState(void){
  return restored;
 }
 static void finish(void){
- if(finished||restoring)return;
+ if(finished||restoring||restoreAttempts>=4)return;
  restoreRequested=YES;operationGeneration++;
  tearDownUserWakeMonitors();
- if(systemSleeping||!lidOpen())return;
+ if(systemSleeping||(screenSleepBeforeBlank&&!atomic_load(&removalObserved))||!lidOpen())return;
  restoring=YES;
+ restoreAttempts++;
+ NSUInteger attemptGeneration=operationGeneration;
+ lastRecoveryPanels=panelAvailability(screenTopology());
  BOOL recovery=YES;
  if(externalWasPresent&&(atomic_load(&removalObserved)||externalDisconnected||!externalOnline()))recovery=command(helperPath(@"DisplayManager"),savedBuiltins.count?@[@"recover-builtin",@"--enable-only",@"--owned-blank-recovery"]:@[@"recover-builtin",@"--owned-blank-recovery"]);
  BOOL restored=recovery&&restoreState();
@@ -238,7 +274,7 @@ static void finish(void){
  restored=restored&&recovery;
  if(!restored){
   output(@{@"restored":@NO,@"pendingRetry":@YES});
-  if(restoreAttempts++<3)later(0.4,^{finish();});
+  if(restoreAttempts<4)later(0.4,^{if(operationGeneration==attemptGeneration)finish();});
   return;
  }
  finished=YES;
@@ -249,6 +285,7 @@ static void finish(void){
  if(!testing)[NSApp terminate:nil];
 }
 static void requestExplicitFinish(void){
+ screenSleepBeforeBlank=NO;
  restoreAttempts = 0;
  finish();
 }
@@ -276,20 +313,36 @@ static void installUserWakeMonitors(NSUInteger generation){
 @end
 @implementation SleepObserver
 -(void)changed:(NSNotification *)notification{
- if([notification.name isEqual:NSWorkspaceScreensDidWakeNotification]&&!systemSleeping&&!restoreRequested&&!RDTopologyShouldProcess(&topologyGate,screenTopology(),RDEventScreenWake,0))return;
- if([notification.name isEqual:NSApplicationDidChangeScreenParametersNotification]&&!RDTopologyShouldProcess(&topologyGate,screenTopology(),RDEventScreenParameters,0))return;
  if(finished)return;
  NSString *name=notification.name;
- if([name isEqual:NSWorkspaceWillSleepNotification]||([name isEqual:NSWorkspaceScreensDidSleepNotification]&&!powerIssued)){
+ if([name isEqual:NSWorkspaceWillSleepNotification]){
   systemSleeping=YES;operationGeneration++;return;
  }
+ if([name isEqual:NSWorkspaceScreensDidSleepNotification]&&!powerIssued){
+  if(!restoreRequested){screenSleepBeforeBlank=YES;operationGeneration++;}
+  return;
+ }
+ if([name isEqual:NSWorkspaceScreensDidWakeNotification]){
+  if(systemSleeping)return;
+  if(!processTopologyEvent(RDEventScreenWake,0)&&!screenSleepBeforeBlank)return;
+ }
+ if([name isEqual:NSApplicationDidChangeScreenParametersNotification]&&!processTopologyEvent(RDEventScreenParameters,0))return;
  BOOL waking=[name isEqual:NSWorkspaceDidWakeNotification]||[name isEqual:NSWorkspaceScreensDidWakeNotification];
- if(waking){systemSleeping=NO;restoreAttempts=0;}
+ if(waking){systemSleeping=NO;screenSleepBeforeBlank=NO;restoreAttempts=0;}
  BOOL online=externalOnline();
- if(externalWasPresent&&(!online||atomic_load(&removalObserved)))externalDisconnected=YES;
+ if(externalWasPresent&&!externalDisconnected){
+  BOOL removed=atomic_load(&removalObserved);
+  if(!removed&&!online){
+   PanelAvailability panels=panelAvailability(screenTopology());
+   removed=panels==PanelPhysical||panels==PanelNone;
+  }
+  if(removed){externalDisconnected=YES;restoreAttempts=0;}
+ }
  BOOL newlyConnectedExternal = !externalWasPresent && online && powerIssued;
- if(restoreRequested||(externalWasPresent&&externalDisconnected)||newlyConnectedExternal||[name isEqual:NSWorkspaceDidWakeNotification]||(waking&&!online)){
-  if(newlyConnectedExternal || (externalWasPresent&&externalDisconnected)) restoreAttempts=0;
+ if(newlyConnectedExternal)restoreAttempts=0;
+ if(restoreRequested&&restoreAttempts>0)return;
+ BOOL physicalScreenWoke=waking&&!online&&panelAvailability(screenTopology())==PanelPhysical;
+ if(restoreRequested||(externalWasPresent&&externalDisconnected)||newlyConnectedExternal||[name isEqual:NSWorkspaceDidWakeNotification]||physicalScreenWoke){
   finish();return;
  }
 }
@@ -297,12 +350,12 @@ static void installUserWakeMonitors(NSUInteger generation){
 
 static void displayChanged(CGDirectDisplayID display,CGDisplayChangeSummaryFlags flags,void *context){
  if(flags&kCGDisplayBeginConfigurationFlag)return;
- if((flags&kCGDisplayRemoveFlag)&&display==blankExternalID)atomic_store(&removalObserved,true);
+ BOOL firstRemoval=(flags&kCGDisplayRemoveFlag)&&display==blankExternalID&&!atomic_exchange(&removalObserved,true);
  if(!(flags&(kCGDisplayAddFlag|kCGDisplayRemoveFlag|kCGDisplayEnabledFlag|kCGDisplayDisabledFlag)))return;
  SleepObserver *observer=(__bridge SleepObserver *)context;
  dispatch_block_t event=^{
-  if(display!=blankExternalID&&!RDTopologyShouldProcess(&topologyGate,screenTopology(),RDEventDisplayCallback,display))return;
-  if((flags&kCGDisplayRemoveFlag)&&display==blankExternalID){externalDisconnected=YES;restoreAttempts=0;operationGeneration++;}
+  if(!processTopologyEvent(RDEventDisplayCallback,display)&&display!=blankExternalID)return;
+  if(firstRemoval){externalDisconnected=YES;restoreAttempts=0;operationGeneration++;}
   if((flags&kCGDisplayAddFlag)&&!panelBuiltin(display)&&!panelVirtual(display)&&powerIssued){
    restoreAttempts=0;
    finish();
@@ -314,7 +367,8 @@ static void displayChanged(CGDirectDisplayID display,CGDisplayChangeSummaryFlags
 }
 
 static void beginBlanking(NSArray *keyboards,NSUInteger generation){
- if(finished||generation!=operationGeneration||systemSleeping||!lidOpen()||(externalWasPresent&&(atomic_load(&removalObserved)||externalDisconnected||!externalOnline()))){finish();return;}
+ if(finished||restoreRequested)return;
+ if(generation!=operationGeneration||systemSleeping||screenSleepBeforeBlank||!lidOpen()||(externalWasPresent&&(atomic_load(&removalObserved)||externalDisconnected||!externalOnline()))){finish();return;}
  NSData *data=[NSData dataWithContentsOfFile:statePath];
  NSMutableDictionary *state=[[NSJSONSerialization JSONObjectWithData:data options:NSJSONReadingMutableContainers error:nil]mutableCopy];
  if(!state){finish();return;}

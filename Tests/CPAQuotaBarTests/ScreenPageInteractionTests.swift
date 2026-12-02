@@ -13,6 +13,7 @@ private final class RecordedDisplays: @unchecked Sendable {
         var asleep = false
         var usable = true
         var width = 1920
+        var externalHz: Double = 165
         var mirror = false
         var lidOpen = true
         var auto = false
@@ -31,6 +32,7 @@ private final class RecordedDisplays: @unchecked Sendable {
         var statusWaiting = false
         var failLayout = false
         var failRollback = false
+        var savedLayout = "双屏镜像"
         var token: String?
         var expires = Date.distantPast
         var priorBuiltin = false
@@ -53,7 +55,7 @@ private final class RecordedDisplays: @unchecked Sendable {
             "asleep": state.asleep, "builtin": builtin, "virtual": !builtin && state.virtualExternal,
             "main": !builtin, "mirror": state.mirror && online,
             "width": builtin ? 1440 : state.width, "height": 1080, "pixelWidth": 3840, "pixelHeight": 2160,
-            "hz": 165, "x": 0, "y": 0
+            "hz": builtin ? 120.0 : state.externalHz, "x": 0, "y": 0
         ]
         if !builtin && state.externalVendor != 0 { row["vendor"] = state.externalVendor }
         return row
@@ -72,7 +74,7 @@ private final class RecordedDisplays: @unchecked Sendable {
                 if hold { state.statusWaiting = true }
                 if state.failStatus { return .init(code: 1, output: "模拟枚举失败") }
                 json["screens"] = [panel(builtin: true), panel(builtin: false)]
-                json["preset"] = "双屏镜像"
+                json["preset"] = state.savedLayout
                 if let token = state.token {
                     json["pendingToken"] = token
                     json["expires"] = state.expires.timeIntervalSince1970
@@ -98,6 +100,8 @@ private final class RecordedDisplays: @unchecked Sendable {
                     if state.failRollback { return .init(code: 1, output: "模拟还原失败") }
                     state.builtin = state.priorBuiltin
                     state.mirror = state.priorMirror
+                } else {
+                    state.savedLayout = state.mirror ? "双屏镜像" : (state.builtin ? "双屏扩展" : "外接专注")
                 }
                 state.token = nil
             case ("ScreenBlank", "--status"):
@@ -256,8 +260,18 @@ struct ScreenPageInteractionTests {
             try page.press(page.button("保留"))
             try await page.ready()
             #expect(page.log.contains(["DisplayManager", "confirm", token]))
+            #expect(page.device.snapshot.savedLayout == layout.rawValue)
+            #expect(!page.label("上次保留"))
             #expect(try page.layouts().selectedSegment == ScreenPageLayout.allCases.firstIndex(of: layout))
         }
+    }
+
+    @Test func reopeningShowsRememberedLayoutWhenOnlyOneScreenIsAvailable() async throws {
+        let page = ScreenPage { $0.savedLayout = "双屏扩展"; $0.external = false; $0.builtin = true }
+        defer { page.window.close() }
+        try await page.ready()
+        #expect(page.label("上次保留：扩展"))
+        #expect(page.log.allSatisfy { ["status", "--status", "--check-recovery", "get"].contains($0[1]) })
     }
 
     @Test func failedLayoutAndFailedRollbackRemainRetryable() async throws {
@@ -278,6 +292,40 @@ struct ScreenPageInteractionTests {
         try await page.ready()
         #expect(page.log.filter { $0 == ["DisplayManager", "rollback-now", token] }.count == 2)
         #expect(try page.layouts().selectedSegment == 0)
+    }
+
+    @Test func externalOnlyTrialShowsAndConfirmsTheNegotiatedRate() async throws {
+        let page = ScreenPage { $0.builtin = true; $0.externalHz = 60 }
+        defer { page.window.close() }
+        try await page.ready()
+        try page.select(.external)
+        try await page.wait { (try? page.button("保留").isEnabled) == true && page.label("60 Hz") }
+        let trial = page.device.snapshot
+        let token = try #require(trial.token)
+        #expect(page.log.contains(["DisplayManager", "guarded-preset", "外接专注"]))
+        #expect(trial.expires.timeIntervalSinceNow > 13 && trial.expires.timeIntervalSinceNow <= 15)
+        #expect(!(try page.button("熄屏").isEnabled))
+        try page.press(page.button("保留"))
+        try await page.ready()
+        #expect(page.log.contains(["DisplayManager", "confirm", token]))
+        #expect(!page.device.snapshot.builtin && page.label("60 Hz"))
+    }
+
+    @Test func switchingFromExternalOnlyToExtendedNegotiatesRateAndRemembersDualLayout() async throws {
+        let page = ScreenPage { $0.builtin = false; $0.external = true; $0.externalHz = 60; $0.savedLayout = "外接专注" }
+        defer { page.window.close() }
+        try await page.ready()
+        #expect(try page.layouts().selectedSegment == 0)
+        try page.select(.extended)
+        try await page.wait { (try? page.button("保留").isEnabled) == true && page.label("60 Hz") }
+        let token = try #require(page.device.snapshot.token)
+        #expect(page.log.contains(["DisplayManager", "guarded-preset", "双屏扩展"]))
+        try page.press(page.button("保留"))
+        try await page.ready()
+        #expect(page.log.contains(["DisplayManager", "confirm", token]))
+        #expect(page.device.snapshot.savedLayout == "双屏扩展")
+        #expect(page.device.snapshot.builtin)
+        #expect(try page.layouts().selectedSegment == 1)
     }
 
     @Test func adoptsExistingDeadlineAndRejectsAnotherWindowsToken() async throws {
@@ -465,6 +513,25 @@ struct ScreenPageInteractionTests {
         try page.press(page.button("恢复背光"))
         try await page.ready()
         #expect(!page.log.contains(["blank"]) && !page.log.contains(["ScreenBlank", "--release"]))
+    }
+
+    @Test func failedReleaseOnVirtualDesktopKeepsRecoveryAndExplainsThePhysicalDisplayWait() async throws {
+        let page = ScreenPage {
+            $0.foreign = true
+            $0.virtualExternal = true
+            $0.blank = .active
+            $0.failRelease = true
+        }
+        defer { page.window.close() }
+        try await page.wait { (try? page.button("恢复背光").isEnabled) == true }
+        try page.press(page.button("恢复背光"))
+        try await page.wait { page.label("切回共享当前桌面") && (try? page.button("恢复背光").isEnabled) == true }
+        #expect(page.log.filter { $0 == ["ScreenBlank", "--release"] }.count == 1)
+        #expect(!page.log.contains(["blank"]))
+        page.device.update { $0.failRelease = false }
+        try page.press(page.button("恢复背光"))
+        try await page.wait { page.label("正在等待物理屏上线") }
+        #expect(!page.label("已恢复背光"))
     }
 
     @Test func recoverBuiltinUsesOnlyOwnedStateAndRechecksWhenAOCReconnects() async throws {
