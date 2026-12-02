@@ -8,6 +8,7 @@
 - **电源流向**：覆盖电池独立供电、适配器直供、边供电边充电与混合供电四种拓扑。
 - **设备与外设电量**：在电源页统一显示同一 Wi-Fi 下已配对的 iPhone、iPad、Apple Watch 以及蓝牙/无线键鼠耳机电量。
 - **应用监视**：查看正在运行的应用及其资源占用，并可安全结束应用。
+- **菜单栏管理** 在「运行 → 菜单栏」列出系统菜单栏项目。拖到「仪表盘」即可收纳，打开项目会调用应用原来的菜单。两个列表都能拖动排序，也能把项目移回系统栏。macOS 27 通过系统设置里的单应用开关收纳，同一应用的图标一起进出。在系统栏排序时，仪表盘只在你的操作期间执行一次原生拖动并还原指针位置。首次使用按页内提示允许辅助功能，必要时选择控制中心的菜单栏设置文件供只读核对。系统固定项目会留在原处。正常退出时展开收纳的图标，下次启动读回选择。
 - **存储清理**：按分类扫描应用缓存、浏览器缓存、开发工具缓存、日志与未完成下载；清理操作移入废纸篓，不直接永久删除。
 - **菜单栏数字**：可在菜单栏仪表盘图标右侧自选展示电量、功耗等关键数字。
 - **屏幕页**按实际连接显示内屏与 AOC AG275UXM 的亮度。外屏支持手动或环境光调节。布局可选仅外屏、扩展、镜像。点击「保留」会记住布局，15 秒内未确认则还原。重新启动和唤醒时会检查已记住的布局。硬件熄屏后可恢复背光，分辨率与刷新率可从页内打开系统显示器设置调整。仪表盘设置的「启动与屏幕」中可开关左上角熄屏。
@@ -28,6 +29,8 @@
 | <img src="docs/screenshots/05-memory-insights.png" width="380" alt="清理中心 · 四维内存透视" /> | <img src="docs/screenshots/06-disk-cleanup.png" width="380" alt="清理中心 · 磁盘缓存清理" /> |
 | **屏幕控制台（DDC 与布局保护）** | **快捷工具箱（一屏三卡）** |
 | <img src="docs/screenshots/07-display-console.png" width="380" alt="屏幕控制台" /> | <img src="docs/screenshots/08-quick-toolbox.png" width="380" alt="快捷工具箱" /> |
+
+![运行管理中的菜单栏收纳页面，示例项目](docs/screenshots/12-menu-bar-manager.png)
 
 ### 偏好设置窗口
 
@@ -66,7 +69,7 @@ open -a "$PWD/dist/Super Dashboard.app" --args --settings
 ## 打包独立 macOS app
 
 打包入口为可执行脚本 `Scripts/package-app.sh`，产物名称为 **Super Dashboard.app**，
-本机修复版本 **3.0.9**，沿用 bundle id `com.local.CPAQuotaBar` 与可执行名 `CPAQuotaBar`。
+版本为 **3.1.0**，沿用 bundle id `com.local.CPAQuotaBar` 与可执行名 `CPAQuotaBar`。
 显示器热插拔防黑屏体系与隔离安全回归见 [DISPLAY_SAFETY_FIX.md](DISPLAY_SAFETY_FIX.md)。
 当前打包目标为 Apple Silicon（arm64）、macOS 14+；默认主程序构建需要完整 Xcode。
 
