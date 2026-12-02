@@ -70,7 +70,9 @@ struct DisplayConsoleIO: Sendable {
     var helperPath: @Sendable (String) -> String? = DisplayConsolePaths.helperPath
     var run: @Sendable (String, [String], TimeInterval) -> DisplayConsolePaths.ExecResult = DisplayConsolePaths.runCommand
     var lidOpen: @Sendable () -> Bool = { DisplaySafetyPolicy.lidIsOpen }
-    var connected: @MainActor @Sendable () -> [ConnectedDisplay] = { ConnectedDisplays.current() }
+    var connected: @MainActor @Sendable () -> [ConnectedDisplay] = {
+        ConnectedDisplays.current().filter { CGDisplayIsOnline($0.id) != 0 }
+    }
     var readBuiltin: @Sendable () -> Double? = BuiltinBrightnessBridge.readPercent
     var writeBuiltin: @Sendable (Double) -> Bool = BuiltinBrightnessBridge.setPercent
     var brightnessAccess: @Sendable (@Sendable () -> Bool) -> Bool = { DisplayConsolePaths.withBrightnessAccess($0) }

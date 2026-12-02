@@ -214,6 +214,63 @@ private final class RecoveryRecorder {
     #expect(sleepNotifier.lastExternalAwakened == true)
 }
 
+@Test @MainActor func removalSurvivesAnOldSnapshotAndResamplesWithoutAnotherNotification() async throws {
+    let builtin = makeDisplay(id: 1, vendor: 1552, flags: RD_BUILTIN | RD_ONLINE | RD_ACTIVE)
+    let external = makeDisplay(id: 3)
+    var current = makeTopology([builtin, external])
+    var reports = 0
+    let notifier = PhysicalDisplayNotifications(snapshot: { current }, watchSystem: false, emit: { reports += 1 })
+    defer { notifier.stop() }
+    notifier.receive(RDEventDisplayCallback, display: 3, flags: .removeFlag)
+    #expect(notifier.lastRemovedExternalID == 3)
+    notifier.clearRemovedExternalIfRecovered(3)
+    #expect(notifier.lastRemovedExternalID == 3)
+    notifier.receive(RDEventScreenParameters)
+    #expect(notifier.lastRemovedExternalID == 3)
+    let reportsBeforeSettlement = reports
+    current = makeTopology([builtin])
+    for _ in 0..<100 where reports == reportsBeforeSettlement { try await Task.sleep(for: .milliseconds(10)) }
+    #expect(reports > reportsBeforeSettlement)
+    #expect(notifier.lastRemovedExternalID == 3)
+    notifier.clearRemovedExternalIfRecovered(3)
+    #expect(notifier.lastRemovedExternalID == 0)
+    notifier.receive(RDEventScreenParameters)
+    #expect(notifier.lastRemovedExternalID == 0)
+}
+
+@Test @MainActor func onlyTheReturningPhysicalDisplayCancelsItsUnplug() {
+    let external = makeDisplay(id: 3)
+    let remote = makeDisplay(id: 10, vendor: 0x5244, model: 0x4150, serial: 1)
+    var current = makeTopology([external])
+    let notifier = PhysicalDisplayNotifications(snapshot: { current }, watchSystem: false, emit: {})
+    defer { notifier.stop() }
+    notifier.receive(RDEventDisplayCallback, display: 3, flags: .removeFlag)
+    notifier.noteSleep()
+    current = makeTopology([external, remote])
+    notifier.receive(RDEventDisplayCallback, display: 10, flags: .addFlag)
+    #expect(notifier.lastRemovedExternalID == 3)
+    #expect(!notifier.lastExternalAwakened)
+    notifier.receive(RDEventDisplayCallback, display: 3, flags: .addFlag)
+    #expect(notifier.lastRemovedExternalID == 0)
+    #expect(notifier.lastExternalAwakened)
+    current = makeTopology([remote])
+    notifier.receive(RDEventDisplayCallback, display: 10, flags: .addFlag)
+    #expect(notifier.lastRemovedExternalID == 3)
+    #expect(!notifier.lastExternalAwakened)
+}
+
+@Test @MainActor func replugDuringAnInFlightRemovalDiscardsTheOldRecoveryRequest() async {
+    let log = RecoveryRecorder(), controller = log.controller()
+    controller.handlePhysicalTopologyEvent(removedExternal: 3)
+    #expect(await eventually { log.blocked != nil })
+    controller.handlePhysicalTopologyEvent(restoreSavedLayout: true)
+    log.release()
+    #expect(await eventually { log.calls.count == 3 && log.active == 0 })
+    #expect(log.calls == [["ScreenBlank", "--recover-orphan", "--observed-removal"],
+                          ["ScreenBlank", "--recover-orphan"], ["DisplayManager", "reconcile", "--layout-only"]])
+    controller.stop()
+}
+
 @Test @MainActor func externalAwakeningAndAsleepWakeRetriesRestoreSavedLayout() async {
     let log = RecoveryRecorder()
     log.blockNext = false

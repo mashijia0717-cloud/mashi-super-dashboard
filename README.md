@@ -66,7 +66,7 @@ open -a "$PWD/dist/Super Dashboard.app" --args --settings
 ## 打包独立 macOS app
 
 打包入口为可执行脚本 `Scripts/package-app.sh`，产物名称为 **Super Dashboard.app**，
-本机修复版本 **3.0.9**，沿用 bundle id `com.local.CPAQuotaBar` 与可执行名 `CPAQuotaBar`。
+本机修复版本 **3.0.10**，沿用 bundle id `com.local.CPAQuotaBar` 与可执行名 `CPAQuotaBar`。
 显示器热插拔防黑屏体系与隔离安全回归见 [DISPLAY_SAFETY_FIX.md](DISPLAY_SAFETY_FIX.md)。
 当前打包目标为 Apple Silicon（arm64）、macOS 14+；默认主程序构建需要完整 Xcode。
 
@@ -124,6 +124,8 @@ test -d '/tmp/super-dashboard-dist/Super Dashboard.app/Contents/Resources/CPAQuo
 ### Helper 范围与限制
 
 使用「仅外屏」熄屏后，如果拔掉 AOC，仪表盘会在上盖打开时恢复内屏和键盘背光。远控独占虚拟显示器期间，macOS 可能推迟启用内屏。切回共享当前桌面或结束该虚拟显示会话后，仪表盘会继续完成恢复。
+
+拔掉外屏后，屏幕页会在内置屏接管时自动显示「单屏 · 仅内置屏」。重新接入原外屏时，仪表盘会沿用上次确认的外接布局。
 
 | Helper | 包含能力与保留的保护 | 当前限制 |
 | --- | --- | --- |

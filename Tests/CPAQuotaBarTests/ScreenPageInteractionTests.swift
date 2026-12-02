@@ -6,6 +6,7 @@ private final class RecordedDisplays: @unchecked Sendable {
     struct State {
         var builtin = false
         var external = true
+        var staleExternalName = false
         var externalID: UInt32 = 3
         var foreign = false
         var virtualExternal = false
@@ -132,7 +133,7 @@ private final class RecordedDisplays: @unchecked Sendable {
             let state = self.snapshot
             var displays: [ConnectedDisplay] = []
             if state.builtin { displays.append(.init(id: 1, index: 1, name: "内置屏", isBuiltin: true)) }
-            if state.external {
+            if state.external || state.staleExternalName {
                 displays.append(.init(id: state.externalID, index: 2, name: state.foreign ? "Ferry Virtual Display" : "AG275UXM", isBuiltin: false))
             }
             return displays
@@ -266,12 +267,44 @@ struct ScreenPageInteractionTests {
         }
     }
 
-    @Test func reopeningShowsRememberedLayoutWhenOnlyOneScreenIsAvailable() async throws {
+    @Test func reopeningShowsBuiltinOnlyWithoutOverwritingExternalPreference() async throws {
         let page = ScreenPage { $0.savedLayout = "双屏扩展"; $0.external = false; $0.builtin = true }
         defer { page.window.close() }
         try await page.ready()
-        #expect(page.label("上次保留：扩展"))
+        #expect(page.label("单屏 · 仅内置屏"))
+        #expect(!page.label("扩展"))
+        #expect(page.device.snapshot.savedLayout == "双屏扩展")
         #expect(page.log.allSatisfy { ["status", "--status", "--check-recovery", "get"].contains($0[1]) })
+    }
+
+    @Test func unpluggingOnTheOpenPageTracksTheOnlyDisplayAndReplugRestoresControls() async throws {
+        let page = ScreenPage { $0.builtin = true; $0.mirror = true; $0.savedLayout = "双屏镜像" }
+        defer { page.window.close() }
+        try await page.ready()
+        #expect(try page.layouts().selectedSegment == 2)
+        page.view.isPresented = true
+        page.device.update { $0.external = false; $0.staleExternalName = true }
+        page.view.physicalChanged()
+        try await page.ready()
+        #expect(page.label("单屏 · 仅内置屏"))
+        #expect(!page.label("AG275UXM"))
+        #expect(page.visible.compactMap { $0 as? NSSegmentedControl }.isEmpty)
+        page.device.update { $0.external = true; $0.staleExternalName = false }
+        page.view.physicalChanged()
+        try await page.ready()
+        #expect(!page.label("单屏 · 仅内置屏"))
+        #expect(try page.layouts().selectedSegment == 2)
+        #expect(page.device.snapshot.savedLayout == "双屏镜像")
+        #expect(page.log.allSatisfy { ["status", "--status", "--check-recovery", "get"].contains($0[1]) })
+    }
+
+    @Test func anOfflineNameCannotBecomeTheOnlyScreenWhileTheBuiltinIsRecovering() async throws {
+        let page = ScreenPage { $0.external = false; $0.builtin = false; $0.staleExternalName = true; $0.owned = true }
+        defer { page.window.close() }
+        try await page.wait { (try? page.button("恢复内置屏").isEnabled) == true }
+        #expect(page.label("当前没有在线的屏幕"))
+        #expect(!page.label("AG275UXM"))
+        #expect(!page.label("单屏 · 仅内置屏"))
     }
 
     @Test func failedLayoutAndFailedRollbackRemainRetryable() async throws {

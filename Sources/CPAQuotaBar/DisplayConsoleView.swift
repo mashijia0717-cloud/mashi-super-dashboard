@@ -219,20 +219,22 @@ final class DisplayConsoleDashboardView: NSView {
     private func render() {
         let available = !busy && !reading && startingBlank == nil
         let active = current.online
+        let otherScreens = screenNames.filter { screen in !current.screens.contains { $0.id == screen.id } }
         if let failure = current.failure {
             topology.stringValue = failure
         } else if current.blank.needsRelease {
             topology.stringValue = current.blank == .active ? "硬件熄屏中" : "背光等待恢复"
-        } else if !active.isEmpty || !screenNames.isEmpty {
+        } else if !active.isEmpty || !otherScreens.isEmpty {
             let panels = active.map { panel in
                 let name = screenNames.first { $0.id == panel.id }?.name ?? panel.displayTitle
                 let title = panel.builtin || panel.isAOC ? panel.displayTitle : name
                 let mode = panel.asleep == true ? "休眠中" : panel.modeSummary
                 return "\(title)  ·  \(mode)"
             }
-            let otherScreens = screenNames.filter { screen in !active.contains { $0.id == screen.id } }
             var rows = panels + otherScreens.map(\.name)
-            if trial == nil, let remembered = current.rememberedLayout, remembered != current.liveLayout {
+            if active.count == 1, current.builtin?.isReady == true, otherScreens.isEmpty {
+                rows.insert("单屏 · 仅内置屏", at: 0)
+            } else if trial == nil, let live = current.liveLayout, let remembered = current.rememberedLayout, remembered != live {
                 rows.append("上次保留：\(remembered.title)")
             }
             topology.stringValue = rows.joined(separator: "\n")

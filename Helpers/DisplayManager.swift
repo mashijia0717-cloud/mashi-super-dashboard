@@ -64,9 +64,10 @@ func automaticDisplayDecision(
     usable: Bool,
     owned: Bool,
     removedOwnedExternal: Bool,
-    builtinDisabledWhileLidOpen: Bool = false
+    builtinDisabledWhileLidOpen: Bool = false,
+    removedExternalStillOnline: Bool = false
 ) -> String {
-    if connected && removedOwnedExternal { return "retry-removal" }
+    if removedExternalStillOnline || (connected && removedOwnedExternal) { return "retry-removal" }
     if builtinDisabledWhileLidOpen && owned && !connected && !usable { return "restore-owned" }
     if (online == 0 || allAsleep) && !removedOwnedExternal { return "asleep-or-unknown" }
     if connected && !usable { return "external-not-ready" }
@@ -810,6 +811,8 @@ if op == "--lifecycle-regression" {
     for row in cases {
         precondition(automaticDisplayDecision(online:row.1,allAsleep:row.2,connected:row.3,usable:row.4,owned:row.5,removedOwnedExternal:row.6,builtinDisabledWhileLidOpen:row.7) == row.8,row.0)
     }
+    precondition(automaticDisplayDecision(online: 2, allAsleep: false, connected: true, usable: true, owned: false,
+        removedOwnedExternal: false, removedExternalStillOnline: true) == "retry-removal")
     precondition(!usableExternal(in:[DisplayAvailability(builtin:false,online:true,active:true,asleep:false,usableMode:false)]))
     precondition(!usableExternal(in:[DisplayAvailability(builtin:false,online:true,active:true,asleep:false,virtualDisplay:true,usableMode:true)]))
     do {
@@ -835,7 +838,7 @@ if op == "--lifecycle-regression" {
     precondition(!builtinReadyForRecovery(builtin:.max,online:.max,active:.max,asleep:0))
     precondition(!builtinReadyForRecovery(builtin:0,online:1,active:1,asleep:0))
     precondition(!builtinReadyForRecovery(builtin:1,online:1,active:1,asleep:1))
-    output(["ok":true,"cases":cases.map { $0.0 } + ["invalid-external-mode-never-disables-builtin","ferry-virtual-never-blocks-builtin-recovery","active-native-lock-exclusion","partial-record-preserved","layout-lease-prevents-blank-start","only-a-confirmed-awake-builtin-completes-recovery"],"realDisplayWrites":0]);exit(0)
+    output(["ok":true,"cases":cases.map { $0.0 } + ["unplugged-dual-display-still-reported-online","invalid-external-mode-never-disables-builtin","ferry-virtual-never-blocks-builtin-recovery","active-native-lock-exclusion","partial-record-preserved","layout-lease-prevents-blank-start","only-a-confirmed-awake-builtin-completes-recovery"],"realDisplayWrites":0]);exit(0)
 }
 if op=="--self-test" || op=="--safety-regression" {
     let internalScreen=DisplayAvailability(builtin:true,online:true,active:true,asleep:false)
@@ -966,7 +969,8 @@ if op == "reconcile" || op == "safety-recover" {
         usable: hasUsableExternal(),
         owned: ownedState != nil,
         removedOwnedExternal: removedOwnedExternal,
-        builtinDisabledWhileLidOpen: isBuiltinDisabledWhileLidOpen()
+        builtinDisabledWhileLidOpen: isBuiltinDisabledWhileLidOpen(),
+        removedExternalStillOnline: online.contains { $0 == removalID && CGDisplayIsBuiltin($0) == 0 }
     )
     if decision == "retry-removal" { fail("拔屏事件后的拓扑尚未收敛，保留恢复记录") }
     if decision == "external-not-ready" { fail("外接屏刚上线但尚不可用，保留内屏并等待后续事件") }
