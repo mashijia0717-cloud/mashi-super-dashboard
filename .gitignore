@@ -2,6 +2,7 @@
 .build/
 .swiftpm/
 dist/
+backups/
 xcuserdata/
 *.xcuserstate
 Package.resolved

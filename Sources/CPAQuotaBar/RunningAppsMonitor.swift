@@ -455,3 +455,214 @@ enum ListeningPortScanner {
         }
     }
 }
+
+// MARK: - Full System Process Monitor (On-demand)
+
+/// 按需采样全量活跃进程（GUI 应用 + 后台进程），仅在用户打开「运行 → 进程」时激活，弹窗收起即停。
+enum SystemProcessMonitor {
+    struct RawProcess: Equatable, Sendable {
+        let pid: Int32
+        let cpuPercent: Double
+        let rssBytes: Int64
+        let command: String
+    }
+
+    private struct GUIAppMeta: Sendable {
+        let name: String
+        let bundleIdentifier: String?
+        let isGUIApp: Bool
+    }
+
+    static func parsePSOutput(
+        _ output: String,
+        excludingPID: Int32,
+        minCPUPercent: Double = 0.1,
+        minMemoryBytes: Int64 = 15 * 1024 * 1024
+    ) -> [RawProcess] {
+        var list: [RawProcess] = []
+        list.reserveCapacity(128)
+        for rawLine in output.split(whereSeparator: \.isNewline) {
+            let parts = rawLine.split(
+                maxSplits: 3,
+                omittingEmptySubsequences: true,
+                whereSeparator: { $0 == " " || $0 == "\t" }
+            )
+            guard parts.count == 4,
+                  let pid = Int32(parts[0]),
+                  pid > 1,
+                  pid != excludingPID else { continue }
+
+            let cpuStr = parts[1].replacingOccurrences(of: ",", with: ".")
+            let cpu = max(0, Double(cpuStr) ?? 0)
+            let rssKB = max(0, Int64(parts[2]) ?? 0)
+            let rssBytes = rssKB * 1024
+            if cpu < minCPUPercent && rssBytes < minMemoryBytes {
+                continue
+            }
+            let cmd = String(parts[3]).trimmingCharacters(in: .whitespaces)
+            guard !cmd.isEmpty else { continue }
+            list.append(RawProcess(pid: pid, cpuPercent: cpu, rssBytes: rssBytes, command: cmd))
+        }
+        return list
+    }
+
+    static func fetchRawProcesses(
+        excludingPID: Int32 = getpid(),
+        shouldContinue: @escaping @Sendable () -> Bool = { !Task.isCancelled }
+    ) -> [RawProcess] {
+        guard shouldContinue() else { return [] }
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: "/bin/ps")
+        proc.arguments = ["-axo", "pid=,pcpu=,rss=,comm="]
+        proc.environment = ["LC_ALL": "C", "LANG": "C"]
+        let outPipe = Pipe()
+        proc.standardInput = FileHandle.nullDevice
+        proc.standardOutput = outPipe
+        proc.standardError = FileHandle.nullDevice
+
+        final class DataBox: @unchecked Sendable {
+            private let lock = NSLock()
+            private var storage = Data()
+            var data: Data {
+                get { lock.withLock { storage } }
+                set { lock.withLock { storage = newValue } }
+            }
+        }
+        let box = DataBox()
+        let group = DispatchGroup()
+        let reader = outPipe.fileHandleForReading
+        group.enter()
+        DispatchQueue.global(qos: .utility).async {
+            box.data = reader.readDataToEndOfFile()
+            group.leave()
+        }
+
+        let done = DispatchSemaphore(value: 0)
+        proc.terminationHandler = { _ in done.signal() }
+        do {
+            try proc.run()
+        } catch {
+            try? outPipe.fileHandleForWriting.close()
+            return []
+        }
+        try? outPipe.fileHandleForWriting.close()
+
+        let deadline = Date().addingTimeInterval(3.0)
+        while done.wait(timeout: .now() + 0.1) == .timedOut {
+            if !shouldContinue() || Date() >= deadline {
+                proc.terminate()
+                if done.wait(timeout: .now() + 0.3) == .timedOut, proc.isRunning {
+                    Darwin.kill(proc.processIdentifier, SIGKILL)
+                    _ = done.wait(timeout: .now() + 0.4)
+                }
+                _ = group.wait(timeout: .now() + 0.4)
+                return []
+            }
+        }
+        guard group.wait(timeout: .now() + 0.5) == .success,
+              shouldContinue(),
+              let output = String(data: box.data, encoding: .utf8) else {
+            return []
+        }
+        return parsePSOutput(output, excludingPID: excludingPID)
+    }
+
+    @MainActor
+    static func snapshot() async -> [SystemProcessEntry] {
+        var guiMap: [Int32: GUIAppMeta] = [:]
+        for app in NSWorkspace.shared.runningApplications {
+            let pid = app.processIdentifier
+            guard pid > 0 else { continue }
+            guiMap[pid] = GUIAppMeta(
+                name: app.localizedName ?? "",
+                bundleIdentifier: app.bundleIdentifier,
+                isGUIApp: true
+            )
+        }
+        let capturedMap = guiMap
+        let selfPID = getpid()
+
+        return await Task.detached(priority: .utility) {
+            let rawList = fetchRawProcesses(excludingPID: selfPID)
+            var entries: [SystemProcessEntry] = []
+            entries.reserveCapacity(rawList.count)
+            for raw in rawList {
+                let meta = capturedMap[raw.pid]
+                let baseName = (raw.command as NSString).lastPathComponent
+                let displayName: String
+                if let title = meta?.name, !title.isEmpty {
+                    displayName = title
+                } else {
+                    displayName = baseName
+                }
+                let identity = RunningAppsMonitor.readProcessInfo(processIdentifier: raw.pid).map {
+                    RunningAppsMonitor.identity(processIdentifier: raw.pid, info: $0)
+                }
+                entries.append(
+                    SystemProcessEntry(
+                        pid: raw.pid,
+                        name: displayName,
+                        executablePath: raw.command,
+                        cpuPercent: raw.cpuPercent,
+                        memoryBytes: raw.rssBytes,
+                        isGUIApp: meta?.isGUIApp ?? false,
+                        bundleIdentifier: meta?.bundleIdentifier,
+                        identity: identity
+                    )
+                )
+            }
+            return entries
+        }.value
+    }
+
+    static func defaultProtectedPIDs() -> Set<Int32> {
+        var protected: Set<Int32> = [1, getpid()]
+        var cursor = getpid()
+        while let info = RunningAppsMonitor.readProcessInfo(processIdentifier: cursor), info.pbi_ppid > 1 {
+            cursor = Int32(info.pbi_ppid)
+            guard protected.insert(cursor).inserted else { break }
+        }
+        return protected
+    }
+
+    @MainActor
+    static func terminate(
+        _ entry: SystemProcessEntry,
+        force: Bool,
+        selfPID: Int32 = getpid(),
+        protectedPIDs: Set<Int32> = defaultProtectedPIDs(),
+        readIdentity: (Int32) -> RunningAppIdentity? = { pid in
+            RunningAppsMonitor.readProcessInfo(processIdentifier: pid).map {
+                RunningAppsMonitor.identity(processIdentifier: pid, info: $0)
+            }
+        },
+        terminateApp: (Int32, Bool) -> Bool = { pid, force in
+            guard let app = NSRunningApplication(processIdentifier: pid), !app.isTerminated else {
+                return false
+            }
+            return force ? app.forceTerminate() : app.terminate()
+        },
+        sendSignal: (Int32, Int32) -> Int32 = { Darwin.kill($0, $1) }
+    ) -> SystemProcessTerminationResult {
+        guard !SystemProcessHelpers.isProtected(pid: entry.pid, selfPID: selfPID, protectedPIDs: protectedPIDs) else {
+            return .protectedProcess
+        }
+        if let expected = entry.identity {
+            guard let observed = readIdentity(entry.pid) else {
+                return .processNotRunning
+            }
+            guard observed == expected else {
+                return .identityChanged
+            }
+        }
+        if terminateApp(entry.pid, force) {
+            return .requested
+        }
+        let signal = force ? SIGKILL : SIGTERM
+        if sendSignal(entry.pid, signal) == 0 {
+            return .requested
+        }
+        let code = errno
+        return code == ESRCH ? .processNotRunning : .failed(code)
+    }
+}

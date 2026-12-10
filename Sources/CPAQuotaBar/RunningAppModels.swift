@@ -18,15 +18,128 @@ enum RunningAppsSortMode: String, CaseIterable, Sendable {
 
 enum RunningPageSubmode: String, CaseIterable, Sendable {
     case apps
+    case processes
     case ports
     case menuBar
 
     var title: String {
         switch self {
         case .apps: "应用"
+        case .processes: "进程"
         case .ports: "端口"
         case .menuBar: "菜单栏"
         }
+    }
+}
+
+enum ProcessSortOrder: String, CaseIterable, Sendable {
+    case cpu
+    case memory
+
+    var title: String {
+        switch self {
+        case .cpu: "CPU"
+        case .memory: "内存"
+        }
+    }
+}
+
+enum ProcessKindFilter: String, CaseIterable, Sendable {
+    case all
+    case guiApps
+    case background
+
+    var title: String {
+        switch self {
+        case .all: "全部"
+        case .guiApps: "应用"
+        case .background: "后台"
+        }
+    }
+}
+
+struct SystemProcessEntry: Identifiable, Hashable, Sendable {
+    let pid: Int32
+    let name: String
+    let executablePath: String
+    let cpuPercent: Double
+    let memoryBytes: Int64
+    let isGUIApp: Bool
+    let bundleIdentifier: String?
+    let identity: RunningAppIdentity?
+
+    init(
+        pid: Int32,
+        name: String,
+        executablePath: String,
+        cpuPercent: Double,
+        memoryBytes: Int64,
+        isGUIApp: Bool,
+        bundleIdentifier: String? = nil,
+        identity: RunningAppIdentity? = nil
+    ) {
+        self.pid = pid
+        self.name = name
+        self.executablePath = executablePath
+        self.cpuPercent = cpuPercent
+        self.memoryBytes = memoryBytes
+        self.isGUIApp = isGUIApp
+        self.bundleIdentifier = bundleIdentifier
+        self.identity = identity
+    }
+
+    var id: Int32 { pid }
+}
+
+enum SystemProcessTerminationResult: Equatable, Sendable {
+    case requested
+    case protectedProcess
+    case identityChanged
+    case processNotRunning
+    case failed(Int32)
+}
+
+enum SystemProcessHelpers {
+    static func filterAndSort(
+        _ processes: [SystemProcessEntry],
+        query: String,
+        kindFilter: ProcessKindFilter = .all,
+        sortOrder: ProcessSortOrder = .cpu
+    ) -> [SystemProcessEntry] {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let filtered = processes.filter { proc in
+            switch kindFilter {
+            case .all: break
+            case .guiApps:
+                if !proc.isGUIApp { return false }
+            case .background:
+                if proc.isGUIApp { return false }
+            }
+            guard !trimmed.isEmpty else { return true }
+            return proc.name.lowercased().contains(trimmed)
+                || String(proc.pid).contains(trimmed)
+                || proc.executablePath.lowercased().contains(trimmed)
+                || (proc.bundleIdentifier?.lowercased().contains(trimmed) ?? false)
+        }
+
+        switch sortOrder {
+        case .cpu:
+            return filtered.sorted { lhs, rhs in
+                if lhs.cpuPercent != rhs.cpuPercent { return lhs.cpuPercent > rhs.cpuPercent }
+                if lhs.memoryBytes != rhs.memoryBytes { return lhs.memoryBytes > rhs.memoryBytes }
+                return lhs.pid < rhs.pid
+            }
+        case .memory:
+            return filtered.sorted { lhs, rhs in
+                if lhs.memoryBytes != rhs.memoryBytes { return lhs.memoryBytes > rhs.memoryBytes }
+                if lhs.cpuPercent != rhs.cpuPercent { return lhs.cpuPercent > rhs.cpuPercent }
+                return lhs.pid < rhs.pid
+            }
+        }
+    }
+
+    static func isProtected(pid: Int32, selfPID: Int32, protectedPIDs: Set<Int32> = []) -> Bool {
+        pid <= 1 || pid == selfPID || protectedPIDs.contains(pid)
     }
 }
 

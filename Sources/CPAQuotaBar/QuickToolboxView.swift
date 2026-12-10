@@ -344,16 +344,14 @@ final class QuickToolboxDashboardView: NSView {
     var onHeightChanged: (() -> Void)?
 
     private let rootStack = FullWidthStackView()
-    private let presentationToggleButton = NSButton(title: "演示净空", target: nil, action: nil)
-    private let desktopToggleButton = NSButton(title: "隐藏桌面图标", target: nil, action: nil)
-    private let screenCleanButton = NSButton(title: "擦屏模式", target: nil, action: nil)
-    private let cleanClipboardButton = NSButton(title: "纯文本剪贴板", target: nil, action: nil)
+    private let presentationToggleButton = MinimalPillButton(title: "演示净空", symbol: "sparkles.tv", style: .controlTile)
+    private let desktopToggleButton = MinimalPillButton(title: "隐藏桌面图标", symbol: "menubar.dock.rectangle", style: .controlTile)
+    private let screenCleanButton = MinimalPillButton(title: "擦屏模式", symbol: "hand.raised.fill", style: .controlTile)
+    private let cleanClipboardButton = MinimalPillButton(title: "纯文本剪贴板", symbol: "doc.on.clipboard", style: .controlTile)
 
-    private let keepAwakeSegment = NSSegmentedControl(
+    private let keepAwakeSegment = AppleSegmentedControl(
         labels: ["关闭", "30分", "1小时", "2小时", "一直"],
-        trackingMode: .selectOne,
-        target: nil,
-        action: nil
+        style: .compact
     )
     private let sceneStatusLabel = NSTextField(wrappingLabelWithString: "跟随系统默认休眠设置")
 
@@ -364,13 +362,14 @@ final class QuickToolboxDashboardView: NSView {
     private var audioObserverToken: UUID?
     private var presentationObserverToken: UUID?
 
+    private let vpnDot = AppleStatusDot(size: 5.5, color: AppleDesign.softGreen)
     private let netInterfaceValue = NSTextField(labelWithString: "--")
     private let netIPValue = NSTextField(labelWithString: "--")
     private let netRouterValue = NSTextField(labelWithString: "--")
     private let netDNSValue = NSTextField(labelWithString: "--")
     private let latencyStatusLabel = NSTextField(wrappingLabelWithString: "")
     private let latencyDiagnosisLabel = NSTextField(wrappingLabelWithString: "")
-    private let pingButton = NSButton(title: "延迟自检", target: nil, action: nil)
+    private let pingButton = MinimalPillButton(title: "延迟自检", style: .mini)
     private var rawLocalIP = "--"
     private var rawRouterIP = "--"
     private var networkSnapshot: NetworkDiagnosticsSnapshot?
@@ -393,7 +392,7 @@ final class QuickToolboxDashboardView: NSView {
 
         rootStack.orientation = .vertical
         rootStack.alignment = .leading
-        rootStack.spacing = 8
+        rootStack.spacing = 10
         rootStack.translatesAutoresizingMaskIntoConstraints = false
         addSubview(rootStack)
 
@@ -402,7 +401,7 @@ final class QuickToolboxDashboardView: NSView {
         rootStack.addArrangedSubview(makeNetworkCard())
 
         feedbackLabel.font = .systemFont(ofSize: 10.5, weight: .medium)
-        feedbackLabel.textColor = .systemGreen
+        feedbackLabel.textColor = AppleDesign.softGreen
         feedbackLabel.alignment = .center
         feedbackLabel.isHidden = true
         rootStack.addArrangedSubview(feedbackLabel)
@@ -458,20 +457,22 @@ final class QuickToolboxDashboardView: NSView {
             feedbackLabel.isHidden = true
         }
         presentationToggleButton.title = presActive ? "退出演示" : "演示净空"
+        presentationToggleButton.pillStyle = presActive ? .controlTileActive : .controlTile
         presentationToggleButton.isEnabled = !controller.isTransitioning && productivityTask == nil
         desktopToggleButton.isEnabled = !presActive && !controller.isTransitioning && productivityTask == nil
 
         let keepAwakeSummary = keepAwakeSummaryProvider?() ?? (modeIndex: 0, statusText: "跟随系统默认休眠设置")
         keepAwakeSegment.selectedSegment = keepAwakeSummary.modeIndex
+        keepAwakeSegment.needsDisplay = true
         if let err = controller.lastError {
             sceneStatusLabel.stringValue = err
-            sceneStatusLabel.textColor = .systemRed
+            sceneStatusLabel.textColor = AppleDesign.softRed
         } else if controller.isTransitioning {
             sceneStatusLabel.stringValue = "正在切换演示净空状态，请稍候…"
             sceneStatusLabel.textColor = .secondaryLabelColor
         } else if presActive {
             sceneStatusLabel.stringValue = "演示净空中：临时常亮 · 桌面图标隐藏 · IP 已打码（原定时保留）"
-            sceneStatusLabel.textColor = .systemOrange
+            sceneStatusLabel.textColor = AppleDesign.softAmber
         } else {
             sceneStatusLabel.stringValue = keepAwakeSummary.statusText
             sceneStatusLabel.textColor = .secondaryLabelColor
@@ -503,7 +504,8 @@ final class QuickToolboxDashboardView: NSView {
         rawRouterIP = net.routerIPv4
         let mask = PresentationModeController.shared.maskIPAddresses
         netInterfaceValue.stringValue = net.vpnTunnelActive ? "\(net.interfaceName) · VPN" : net.interfaceName
-        netInterfaceValue.textColor = net.vpnTunnelActive ? .systemTeal : .labelColor
+        netInterfaceValue.textColor = .labelColor
+        vpnDot.isHidden = !net.vpnTunnelActive
         netInterfaceValue.toolTip = net.vpnTunnelActive ? "主用接口 \(net.interfaceName)，检测到活动隧道接口" : "主用接口 \(net.interfaceName)"
         netIPValue.stringValue = PresentationModeController.maskedIP(net.localIPv4, masked: mask)
         netRouterValue.stringValue = PresentationModeController.maskedIP(net.routerIPv4, masked: mask)
@@ -531,7 +533,7 @@ final class QuickToolboxDashboardView: NSView {
         audioOutputPopup.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         audioOutputPopup.widthAnchor.constraint(lessThanOrEqualToConstant: 236).isActive = true
         let outLbl = NSTextField(labelWithString: "输出设备")
-        outLbl.font = .systemFont(ofSize: 11)
+        outLbl.font = .systemFont(ofSize: 11.5)
         outLbl.textColor = .secondaryLabelColor
         let outRow = NSStackView(views: [outLbl, NSView(), audioOutputPopup])
         outRow.orientation = .horizontal
@@ -544,24 +546,27 @@ final class QuickToolboxDashboardView: NSView {
         audioInputPopup.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         audioInputPopup.widthAnchor.constraint(lessThanOrEqualToConstant: 236).isActive = true
         let inLbl = NSTextField(labelWithString: "输入麦克风")
-        inLbl.font = .systemFont(ofSize: 11)
+        inLbl.font = .systemFont(ofSize: 11.5)
         inLbl.textColor = .secondaryLabelColor
         let inRow = NSStackView(views: [inLbl, NSView(), audioInputPopup])
         inRow.orientation = .horizontal
         inRow.alignment = .centerY
         stack.addArrangedSubview(inRow)
 
+        stack.addArrangedSubview(AppleHairlineSeparatorView())
+
         lockBuiltinMicSwitch.controlSize = .small
         lockBuiltinMicSwitch.target = self
         lockBuiltinMicSwitch.action = #selector(lockBuiltinMicToggled)
         let guardLbl = NSTextField(wrappingLabelWithString: "锁定内置麦克风（防蓝牙耳机切通话低音质）")
-        guardLbl.font = .systemFont(ofSize: 10.5, weight: .medium)
+        guardLbl.font = .systemFont(ofSize: 11, weight: .regular)
+        guardLbl.textColor = .labelColor
         let guardRow = NSStackView(views: [guardLbl, NSView(), lockBuiltinMicSwitch])
         guardRow.orientation = .horizontal
         guardRow.alignment = .centerY
         stack.addArrangedSubview(guardRow)
         audioStatusLabel.font = .systemFont(ofSize: 10.5)
-        audioStatusLabel.textColor = .systemRed
+        audioStatusLabel.textColor = AppleDesign.softRed
         audioStatusLabel.isHidden = true
         stack.addArrangedSubview(audioStatusLabel)
         return card
@@ -610,35 +615,41 @@ final class QuickToolboxDashboardView: NSView {
     private func makeScreenAndDesktopCard() -> NSView {
         let card = LiquidGlassCardView()
         let stack = cardContentStack(in: card)
-        stack.addArrangedSubview(sectionHeader(symbol: "sun.max.fill", title: "屏幕常亮与桌面效率"))
+        stack.addArrangedSubview(sectionHeader(symbol: "sun.max", title: "屏幕常亮与桌面效率"))
 
-        keepAwakeSegment.controlSize = .small
-        keepAwakeSegment.segmentDistribution = .fillEqually
         keepAwakeSegment.target = self
         keepAwakeSegment.action = #selector(keepAwakeChanged)
+        keepAwakeSegment.heightAnchor.constraint(equalToConstant: 26).isActive = true
         stack.addArrangedSubview(keepAwakeSegment)
 
         sceneStatusLabel.font = .systemFont(ofSize: 10.5)
         sceneStatusLabel.textColor = .secondaryLabelColor
         stack.addArrangedSubview(sceneStatusLabel)
 
-        configureActionButton(presentationToggleButton, symbol: "sparkles.tv", action: #selector(togglePresentationTapped))
+        presentationToggleButton.target = self
+        presentationToggleButton.action = #selector(togglePresentationTapped)
         presentationToggleButton.toolTip = "一键开启临时常亮、隐藏桌面图标并对局域网 IP 打码；退出时恢复原状"
-        configureActionButton(desktopToggleButton, symbol: "menubar.dock.rectangle", action: #selector(toggleDesktopIcons))
-        configureActionButton(screenCleanButton, symbol: "hand.raised.fill", action: #selector(triggerScreenClean))
+
+        desktopToggleButton.target = self
+        desktopToggleButton.action = #selector(toggleDesktopIcons)
+
+        screenCleanButton.target = self
+        screenCleanButton.action = #selector(triggerScreenClean)
         screenCleanButton.toolTip = "锁定键盘与鼠标点击，方便清洁屏幕与键盘"
-        configureActionButton(cleanClipboardButton, symbol: "doc.on.clipboard", action: #selector(cleanClipboard))
+
+        cleanClipboardButton.target = self
+        cleanClipboardButton.action = #selector(cleanClipboard)
 
         let primaryRow = NSStackView(views: [presentationToggleButton, desktopToggleButton])
         primaryRow.orientation = .horizontal
         primaryRow.distribution = .fillEqually
-        primaryRow.spacing = 6
+        primaryRow.spacing = 8
         stack.addArrangedSubview(primaryRow)
 
         let secondaryRow = NSStackView(views: [screenCleanButton, cleanClipboardButton])
         secondaryRow.orientation = .horizontal
         secondaryRow.distribution = .fillEqually
-        secondaryRow.spacing = 6
+        secondaryRow.spacing = 8
         stack.addArrangedSubview(secondaryRow)
         return card
     }
@@ -647,17 +658,11 @@ final class QuickToolboxDashboardView: NSView {
         let card = LiquidGlassCardView()
         let stack = cardContentStack(in: card)
 
-        let copyIPBtn = NSButton(title: "复制 IP", target: self, action: #selector(copyLocalIP))
-        copyIPBtn.controlSize = .mini
-        copyIPBtn.bezelStyle = .rounded
+        let copyIPBtn = MinimalPillButton(title: "复制 IP", style: .mini, target: self, action: #selector(copyLocalIP))
         pingButton.target = self
         pingButton.action = #selector(runLatencyProbe)
-        pingButton.controlSize = .mini
-        pingButton.bezelStyle = .rounded
         pingButton.toolTip = "并发检测网关、国内与国际节点 TCP 握手耗时（非带宽测速）"
-        let netSettingsBtn = NSButton(title: "网络设置", target: self, action: #selector(openNetworkSettings))
-        netSettingsBtn.controlSize = .mini
-        netSettingsBtn.bezelStyle = .rounded
+        let netSettingsBtn = MinimalPillButton(title: "网络设置", style: .mini, target: self, action: #selector(openNetworkSettings))
 
         let headerRow = NSStackView(views: [
             sectionHeader(symbol: "network", title: "网络速览"),
@@ -671,13 +676,14 @@ final class QuickToolboxDashboardView: NSView {
         headerRow.spacing = 5
         stack.addArrangedSubview(headerRow)
 
+        vpnDot.isHidden = true
         let gridTop = NSStackView(views: [
-            compactNetworkCell(title: "接口", valueLabel: netInterfaceValue),
+            compactNetworkCell(title: "接口", valueLabel: netInterfaceValue, leadingDot: vpnDot),
             compactNetworkCell(title: "本机 IP", valueLabel: netIPValue)
         ])
         gridTop.orientation = .horizontal
         gridTop.distribution = .fillEqually
-        gridTop.spacing = 6
+        gridTop.spacing = 8
         stack.addArrangedSubview(gridTop)
 
         let gridBottom = NSStackView(views: [
@@ -686,7 +692,7 @@ final class QuickToolboxDashboardView: NSView {
         ])
         gridBottom.orientation = .horizontal
         gridBottom.distribution = .fillEqually
-        gridBottom.spacing = 6
+        gridBottom.spacing = 8
         stack.addArrangedSubview(gridBottom)
 
         latencyStatusLabel.font = .monospacedDigitSystemFont(ofSize: 10.5, weight: .regular)
@@ -695,7 +701,7 @@ final class QuickToolboxDashboardView: NSView {
         stack.addArrangedSubview(latencyStatusLabel)
 
         latencyDiagnosisLabel.font = .systemFont(ofSize: 10.5, weight: .medium)
-        latencyDiagnosisLabel.textColor = .systemTeal
+        latencyDiagnosisLabel.textColor = AppleDesign.softGreen
         latencyDiagnosisLabel.isHidden = true
         stack.addArrangedSubview(latencyDiagnosisLabel)
         return card
@@ -705,8 +711,8 @@ final class QuickToolboxDashboardView: NSView {
         let stack = FullWidthStackView()
         stack.orientation = .vertical
         stack.alignment = .leading
-        stack.spacing = 7
-        stack.edgeInsets = NSEdgeInsets(top: 10, left: 12, bottom: 10, right: 12)
+        stack.spacing = 8
+        stack.edgeInsets = NSEdgeInsets(top: 11, left: 13, bottom: 11, right: 13)
         stack.translatesAutoresizingMaskIntoConstraints = false
         card.addSubview(stack)
         NSLayoutConstraint.activate([
@@ -720,10 +726,9 @@ final class QuickToolboxDashboardView: NSView {
 
     private func sectionHeader(symbol: String, title: String) -> NSView {
         let icon = NSImageView(image: NSImage(systemSymbolName: symbol, accessibilityDescription: nil) ?? NSImage())
-        icon.contentTintColor = .systemBlue
-        icon.symbolConfiguration = .init(pointSize: 12, weight: .semibold)
-        let label = NSTextField(labelWithString: title)
-        label.font = .systemFont(ofSize: 12, weight: .semibold)
+        icon.contentTintColor = .secondaryLabelColor
+        icon.symbolConfiguration = .init(pointSize: 11.5, weight: .medium)
+        let label = AppleDesign.makeSectionCaption(title)
         let row = NSStackView(views: [icon, label])
         row.orientation = .horizontal
         row.alignment = .centerY
@@ -731,7 +736,7 @@ final class QuickToolboxDashboardView: NSView {
         return row
     }
 
-    private func compactNetworkCell(title: String, valueLabel: NSTextField) -> NSView {
+    private func compactNetworkCell(title: String, valueLabel: NSTextField, leadingDot: NSView? = nil) -> NSView {
         let tile = NetworkInfoTileView()
         let left = NSTextField(labelWithString: title)
         left.font = .systemFont(ofSize: 10.5)
@@ -740,6 +745,7 @@ final class QuickToolboxDashboardView: NSView {
         left.setContentCompressionResistancePriority(.required, for: .horizontal)
 
         valueLabel.font = .monospacedDigitSystemFont(ofSize: 11, weight: .medium)
+        valueLabel.textColor = .labelColor
         valueLabel.alignment = .right
         valueLabel.lineBreakMode = .byTruncatingMiddle
         valueLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
@@ -747,34 +753,29 @@ final class QuickToolboxDashboardView: NSView {
         let spacer = NSView()
         spacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
 
-        let row = NSStackView(views: [left, spacer, valueLabel])
+        var views: [NSView] = [left, spacer]
+        if let leadingDot { views.append(leadingDot) }
+        views.append(valueLabel)
+
+        let row = NSStackView(views: views)
         row.orientation = .horizontal
         row.alignment = .centerY
-        row.spacing = 6
+        row.spacing = 5
         row.translatesAutoresizingMaskIntoConstraints = false
         tile.addSubview(row)
         NSLayoutConstraint.activate([
-            tile.heightAnchor.constraint(equalToConstant: 26),
-            row.leadingAnchor.constraint(equalTo: tile.leadingAnchor, constant: 8),
-            row.trailingAnchor.constraint(equalTo: tile.trailingAnchor, constant: -8),
+            tile.heightAnchor.constraint(equalToConstant: 28),
+            row.leadingAnchor.constraint(equalTo: tile.leadingAnchor, constant: 9),
+            row.trailingAnchor.constraint(equalTo: tile.trailingAnchor, constant: -9),
             row.centerYAnchor.constraint(equalTo: tile.centerYAnchor)
         ])
         return tile
     }
 
-    private func configureActionButton(_ button: NSButton, symbol: String, action: Selector) {
-        button.target = self
-        button.action = action
-        button.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)
-        button.imagePosition = .imageLeading
-        button.controlSize = .small
-        button.bezelStyle = .rounded
-    }
-
     private func flashFeedback(_ text: String, isError: Bool = false) {
         feedbackTask?.cancel()
         feedbackLabel.stringValue = text
-        feedbackLabel.textColor = isError ? .systemRed : .systemGreen
+        feedbackLabel.textColor = isError ? AppleDesign.softRed : AppleDesign.softGreen
         feedbackLabel.isHidden = false
         invalidateIntrinsicContentSize()
         DispatchQueue.main.async { [weak self] in self?.onHeightChanged?() }
@@ -889,7 +890,7 @@ final class QuickToolboxDashboardView: NSView {
             self.latencyStatusLabel.stringValue = parts.joined(separator: " · ")
 
             let diagnosis = NetworkProbeDiagnosis.evaluate(gateway: gw, domestic: cn, international: intl, hasGateway: router != "--" && !router.isEmpty)
-            self.latencyDiagnosisLabel.textColor = diagnosis.severity == .success ? .systemGreen : .systemOrange
+            self.latencyDiagnosisLabel.textColor = diagnosis.severity == .success ? AppleDesign.softGreen : AppleDesign.softAmber
             self.latencyDiagnosisLabel.stringValue = diagnosis.message
             self.latencyDiagnosisLabel.isHidden = false
             self.invalidateIntrinsicContentSize()
@@ -937,9 +938,9 @@ private final class NetworkInfoTileView: NSView {
     override init(frame: NSRect) {
         super.init(frame: frame)
         wantsLayer = true
-        layer?.cornerRadius = 6
+        layer?.cornerRadius = 8
         layer?.cornerCurve = .continuous
-        layer?.borderWidth = 0.75
+        layer?.borderWidth = 0
         applyAppearance()
     }
 
@@ -951,9 +952,6 @@ private final class NetworkInfoTileView: NSView {
     }
 
     private func applyAppearance() {
-        effectiveAppearance.performAsCurrentDrawingAppearance {
-            layer?.backgroundColor = NSColor.labelColor.withAlphaComponent(0.032).cgColor
-            layer?.borderColor = NSColor.labelColor.withAlphaComponent(0.055).cgColor
-        }
+        layer?.backgroundColor = AppleDesign.subtleTileFill(in: self)
     }
 }

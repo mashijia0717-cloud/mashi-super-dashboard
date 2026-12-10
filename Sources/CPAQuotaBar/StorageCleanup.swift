@@ -1,10 +1,57 @@
 import AppKit
 import Foundation
 
-// MARK: - Storage cleanup model
+// MARK: - Unified Storage & Cleanup Models
 
-/// 一个可以安全移入废纸篓的清理对象。清理范围始终限制在当前用户目录内，
-/// 不使用 sudo，也不直接执行 shell 删除命令。
+enum DiskCleanupTab: String, CaseIterable, Identifiable, Sendable {
+    case cache
+    case apps
+    case bigFiles
+    case ai
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .cache: "缓存"
+        case .apps: "卸载"
+        case .bigFiles: "大文件"
+        case .ai: "AI"
+        }
+    }
+
+    var searchPlaceholder: String {
+        switch self {
+        case .cache: "搜索缓存名称或路径…"
+        case .apps: "搜索应用名称或 Bundle ID…"
+        case .bigFiles: "搜索大文件名或路径…"
+        case .ai: "搜索 AI 缓存、模型或配置…"
+        }
+    }
+
+    var primaryActionTitle: String {
+        self == .apps ? "彻底卸载" : "移入废纸篓"
+    }
+}
+
+enum BigFileThreshold: Int64, CaseIterable, Identifiable, Sendable {
+    case mb50 = 52_428_800
+    case mb200 = 209_715_200
+    case gb1 = 1_073_741_824
+
+    var id: Int64 { rawValue }
+
+    var label: String {
+        switch self {
+        case .mb50: "50M+"
+        case .mb200: "200M+"
+        case .gb1: "1G+"
+        }
+    }
+}
+
+/// 一个可以安全移入废纸篓的清理对象。
+/// 缓存/大文件/AI 数据始终限定在用户目录内；应用卸载限定在 /Applications 与 ~/Applications 且排除自身及系统核心应用。
 struct StorageCleanupItem: Hashable, Identifiable, Sendable {
     let id: String
     let categoryID: String
@@ -12,6 +59,40 @@ struct StorageCleanupItem: Hashable, Identifiable, Sendable {
     let name: String
     let bytes: Int64
     let isDirectory: Bool
+    let tab: DiskCleanupTab
+    let subtitle: String
+    let relatedPaths: [String]
+    let isSafeAutoSelect: Bool
+    let badge: String?
+    let bundleID: String?
+
+    init(
+        id: String,
+        categoryID: String,
+        path: String,
+        name: String,
+        bytes: Int64,
+        isDirectory: Bool,
+        tab: DiskCleanupTab = .cache,
+        subtitle: String = "",
+        relatedPaths: [String] = [],
+        isSafeAutoSelect: Bool = true,
+        badge: String? = nil,
+        bundleID: String? = nil
+    ) {
+        self.id = id
+        self.categoryID = categoryID
+        self.path = path
+        self.name = name
+        self.bytes = bytes
+        self.isDirectory = isDirectory
+        self.tab = tab
+        self.subtitle = subtitle
+        self.relatedPaths = relatedPaths
+        self.isSafeAutoSelect = isSafeAutoSelect
+        self.badge = badge
+        self.bundleID = bundleID
+    }
 }
 
 struct StorageCleanupCategory: Identifiable, Sendable {
@@ -32,85 +113,528 @@ struct StorageCleanupSnapshot: Sendable {
     var itemCount: Int { categories.reduce(0) { $0 + $1.items.count } }
 }
 
+struct DiskAuxStats: Sendable, Equatable {
+    var totalBytes: Int64 = 0
+    var freeBytes: Int64 = 0
+    var trashCount: Int = 0
+    var trashBytes: Int64 = 0
+    var xcodeDerivedDataBytes: Int64 = 0
+    var trashRequiresFDA: Bool = false
+
+    var usedBytes: Int64 { max(0, totalBytes - freeBytes) }
+}
+
+struct UnifiedCleanupSnapshot: Sendable {
+    let cacheCategories: [StorageCleanupCategory]
+    let apps: [StorageCleanupItem]
+    let bigFiles: [StorageCleanupItem]
+    let aiData: [StorageCleanupItem]
+    let auxStats: DiskAuxStats
+    let scannedAt: Date
+    let skippedProtectedFolders: Bool
+
+    init(
+        cacheCategories: [StorageCleanupCategory],
+        apps: [StorageCleanupItem],
+        bigFiles: [StorageCleanupItem],
+        aiData: [StorageCleanupItem],
+        auxStats: DiskAuxStats,
+        scannedAt: Date,
+        skippedProtectedFolders: Bool = false
+    ) {
+        self.cacheCategories = cacheCategories
+        self.apps = apps
+        self.bigFiles = bigFiles
+        self.aiData = aiData
+        self.auxStats = auxStats
+        self.scannedAt = scannedAt
+        self.skippedProtectedFolders = skippedProtectedFolders
+    }
+
+    var cacheItems: [StorageCleanupItem] {
+        cacheCategories.flatMap(\.items)
+    }
+
+    var allItems: [StorageCleanupItem] {
+        cacheItems + apps + bigFiles + aiData
+    }
+
+    var reclaimableBytes: Int64 {
+        let cacheTotal = cacheCategories.reduce(Int64(0)) { $0 + $1.bytes }
+        let bigTotal = bigFiles.reduce(Int64(0)) { $0 + $1.bytes }
+        let aiTotal = aiData.reduce(Int64(0)) { $0 + $1.bytes }
+        return cacheTotal + bigTotal + aiTotal
+    }
+
+    func items(
+        for tab: DiskCleanupTab,
+        bigFileThreshold: BigFileThreshold = .mb50,
+        query: String = ""
+    ) -> [StorageCleanupItem] {
+        let raw: [StorageCleanupItem]
+        switch tab {
+        case .cache:
+            raw = cacheItems
+        case .apps:
+            raw = apps
+        case .bigFiles:
+            raw = bigFiles.filter { $0.bytes >= bigFileThreshold.rawValue }
+        case .ai:
+            raw = aiData
+        }
+        let q = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !q.isEmpty else { return raw }
+        return raw.filter { item in
+            item.name.lowercased().contains(q)
+                || item.path.lowercased().contains(q)
+                || item.subtitle.lowercased().contains(q)
+                || (item.badge?.lowercased().contains(q) ?? false)
+                || (item.bundleID?.lowercased().contains(q) ?? false)
+        }
+    }
+
+    func totalBytes(for tab: DiskCleanupTab, bigFileThreshold: BigFileThreshold = .mb50) -> Int64 {
+        items(for: tab, bigFileThreshold: bigFileThreshold).reduce(0) { $0 + $1.bytes }
+    }
+
+    func safeAutoSelectIDs(
+        for tab: DiskCleanupTab,
+        bigFileThreshold: BigFileThreshold = .mb50,
+        query: String = ""
+    ) -> Set<String> {
+        Set(
+            items(for: tab, bigFileThreshold: bigFileThreshold, query: query)
+                .filter(\.isSafeAutoSelect)
+                .map(\.id)
+        )
+    }
+
+    func removing(ids: Set<String>, auxStats updatedAux: DiskAuxStats? = nil) -> UnifiedCleanupSnapshot {
+        let filteredCategories = cacheCategories.compactMap { category -> StorageCleanupCategory? in
+            let kept = category.items.filter { !ids.contains($0.id) }
+            guard !kept.isEmpty else { return nil }
+            return StorageCleanupCategory(
+                id: category.id,
+                title: category.title,
+                subtitle: category.subtitle,
+                symbol: category.symbol,
+                items: kept
+            )
+        }
+        return UnifiedCleanupSnapshot(
+            cacheCategories: filteredCategories,
+            apps: apps.filter { !ids.contains($0.id) },
+            bigFiles: bigFiles.filter { !ids.contains($0.id) },
+            aiData: aiData.filter { !ids.contains($0.id) },
+            auxStats: updatedAux ?? auxStats,
+            scannedAt: scannedAt,
+            skippedProtectedFolders: skippedProtectedFolders
+        )
+    }
+
+    static let empty = UnifiedCleanupSnapshot(
+        cacheCategories: [],
+        apps: [],
+        bigFiles: [],
+        aiData: [],
+        auxStats: DiskAuxStats(),
+        scannedAt: Date()
+    )
+}
+
 struct StorageCleanupResult: Sendable {
+    let removedIDs: Set<String>
     let removedCount: Int
     let reclaimedBytes: Int64
     let skippedCount: Int
     let errors: [String]
-}
 
-private struct StorageCleanupTarget: Sendable {
-    let categoryID: String
-    let path: String
-    let mode: Mode
-
-    enum Mode: Sendable {
-        case directChildren
-        case matchingSuffixes([String])
+    init(
+        removedIDs: Set<String> = [],
+        removedCount: Int,
+        reclaimedBytes: Int64,
+        skippedCount: Int,
+        errors: [String]
+    ) {
+        self.removedIDs = removedIDs
+        self.removedCount = removedCount
+        self.reclaimedBytes = reclaimedBytes
+        self.skippedCount = skippedCount
+        self.errors = errors
     }
 }
 
-/// 受 Mole 的 clean/analyze 设计启发的本机清理器。
-///
-/// 这里刻意只实现“可重建缓存、日志、开发产物和未完成下载”这类低风险目标，
-/// 并把对象移入 macOS 废纸篓，避免第三方应用拥有永久删除权限。
+struct DirectMaintenanceOutcome: Sendable, Equatable {
+    let removedCount: Int
+    let freedBytes: Int64
+    let failedCount: Int
+    let usedFinderFallback: Bool
+    let errorMessage: String?
+}
+
+// MARK: - Unified Concurrent Storage Cleanup Engine
+
 enum StorageCleanupService {
-    private static let maxItems = 5_000
+    private static let maxItemsPerCategory = 5_000
     private static let maxTraversalFiles = 250_000
+    private static let minGenericCacheBytes: Int64 = 1
+    static let defaultSelfBundleID = "com.local.CPAQuotaBar"
+
+    struct DevCacheSpec: Sendable {
+        let relPath: String
+        let title: String
+        let badge: String
+        let safeByDefault: Bool
+        let guardedByXcode: Bool
+    }
+
+    struct AIDataSpec: Sendable {
+        let relPath: String
+        let title: String
+        let badge: String
+        let safe: Bool
+    }
+
+    /// 合并 Super Dashboard 与 Super Monitor v1.2.0 全部开发工具缓存路径（并集去重）。
+    static let developerCacheSpecs: [DevCacheSpec] = [
+        .init(relPath: "Library/Developer/Xcode/DerivedData", title: "Xcode DerivedData", badge: "开发", safeByDefault: true, guardedByXcode: true),
+        .init(relPath: "Library/Developer/Xcode/iOS DeviceSupport", title: "Xcode iOS 设备符号", badge: "开发", safeByDefault: true, guardedByXcode: false),
+        .init(relPath: "Library/Developer/CoreSimulator/Caches", title: "Xcode 模拟器缓存", badge: "开发", safeByDefault: true, guardedByXcode: true),
+        .init(relPath: "Library/Developer/Xcode/Archives", title: "Xcode 构建归档", badge: "归档", safeByDefault: false, guardedByXcode: false),
+        .init(relPath: "Library/Caches/com.apple.dt.Xcode", title: "Xcode 运行缓存", badge: "开发", safeByDefault: true, guardedByXcode: true),
+        .init(relPath: "Library/Caches/Homebrew", title: "Homebrew 缓存", badge: "开发", safeByDefault: true, guardedByXcode: false),
+        .init(relPath: "Library/Caches/org.swift.swiftpm", title: "SwiftPM 包缓存", badge: "开发", safeByDefault: true, guardedByXcode: false),
+        .init(relPath: "Library/Caches/CocoaPods", title: "CocoaPods 缓存", badge: "开发", safeByDefault: true, guardedByXcode: false),
+        .init(relPath: "Library/Caches/pip", title: "pip 缓存", badge: "开发", safeByDefault: true, guardedByXcode: false),
+        .init(relPath: ".cache/pip", title: "pip 缓存 (~/.cache)", badge: "开发", safeByDefault: true, guardedByXcode: false),
+        .init(relPath: ".cache/uv", title: "uv 包缓存", badge: "开发", safeByDefault: true, guardedByXcode: false),
+        .init(relPath: "Library/Caches/Yarn", title: "Yarn 缓存", badge: "开发", safeByDefault: true, guardedByXcode: false),
+        .init(relPath: ".cache/yarn", title: "Yarn 缓存 (~/.cache)", badge: "开发", safeByDefault: true, guardedByXcode: false),
+        .init(relPath: "Library/Caches/ms-playwright", title: "Playwright 浏览器缓存", badge: "开发", safeByDefault: true, guardedByXcode: false),
+        .init(relPath: "Library/Caches/typescript", title: "TypeScript 缓存", badge: "开发", safeByDefault: true, guardedByXcode: false),
+        .init(relPath: ".npm/_cacache", title: "npm 缓存", badge: "开发", safeByDefault: true, guardedByXcode: false),
+        .init(relPath: "Library/pnpm/store", title: "pnpm 包存储", badge: "开发", safeByDefault: true, guardedByXcode: false),
+        .init(relPath: ".cargo/registry/cache", title: "Rust Cargo 缓存", badge: "开发", safeByDefault: true, guardedByXcode: false),
+        .init(relPath: ".gradle/caches", title: "Gradle 构建缓存", badge: "开发", safeByDefault: true, guardedByXcode: false)
+    ]
+
+    /// 完整迁入 Super Monitor v1.2.0 覆盖的全部 15 项 AI 工具缓存/模型/数据路径。
+    static let aiDataSpecs: [AIDataSpec] = [
+        .init(relPath: "Library/Application Support/Claude/Cache", title: "Claude 资源缓存", badge: "AI 缓存", safe: true),
+        .init(relPath: "Library/Application Support/Claude/Code Cache", title: "Claude 代码缓存", badge: "AI 缓存", safe: true),
+        .init(relPath: "Library/Application Support/Claude/vm_bundles", title: "Claude 虚拟机运行包", badge: "AI 缓存", safe: true),
+        .init(relPath: "Library/Application Support/Cursor/Cache", title: "Cursor 缓存", badge: "AI 缓存", safe: true),
+        .init(relPath: "Library/Application Support/Cursor/CachedData", title: "Cursor 旧版更新缓存", badge: "AI 缓存", safe: true),
+        .init(relPath: "Library/Application Support/Cursor/Code Cache", title: "Cursor 代码缓存", badge: "AI 缓存", safe: true),
+        .init(relPath: ".ollama/models", title: "Ollama 本地模型", badge: "模型", safe: false),
+        .init(relPath: ".cache/huggingface", title: "HuggingFace 模型缓存", badge: "模型", safe: false),
+        .init(relPath: ".lmstudio/models", title: "LM Studio 本地模型", badge: "模型", safe: false),
+        .init(relPath: ".claude", title: "Claude CLI 数据", badge: "含配置", safe: false),
+        .init(relPath: ".codex", title: "Codex CLI 数据", badge: "含配置", safe: false),
+        .init(relPath: ".cursor", title: "Cursor 插件与配置", badge: "含配置", safe: false),
+        .init(relPath: ".gemini", title: "Gemini CLI 数据", badge: "含配置", safe: false),
+        .init(relPath: ".openai", title: "OpenAI 数据", badge: "含配置", safe: false),
+        .init(relPath: "Library/Application Support/Codex", title: "Codex 桌面端数据", badge: "含配置", safe: false)
+    ]
+
+    static let browserCacheRules: [(relPath: String, bundleID: String, title: String)] = [
+        ("Library/Caches/com.apple.Safari", "com.apple.Safari", "Safari"),
+        ("Library/Caches/Google/Chrome", "com.google.Chrome", "Chrome"),
+        ("Library/Caches/com.microsoft.edgemac", "com.microsoft.edgemac", "Edge"),
+        ("Library/Caches/org.mozilla.firefox", "org.mozilla.firefox", "Firefox"),
+        ("Library/Caches/BraveSoftware/Brave-Browser", "com.brave.Browser", "Brave"),
+        ("Library/Caches/Arc", "company.thebrowser.Browser", "Arc"),
+        ("Library/Caches/com.vivaldi.Vivaldi", "com.vivaldi.Vivaldi", "Vivaldi")
+    ]
+
+    private static let genericCacheExclusions: Set<String> = [
+        "Google", "BraveSoftware", "com.apple.Safari", "com.microsoft.edgemac",
+        "org.mozilla.firefox", "Homebrew", "Code", "CocoaPods", "Chromium",
+        "Arc", "com.vivaldi.Vivaldi", "org.swift.swiftpm", "CloudKit", "FamilyCircle",
+        "pip", "Yarn", "ms-playwright", "typescript", "com.apple.dt.Xcode"
+    ]
+
+    // MARK: - Legacy Compatible Cache Scan Entry
 
     static func scan(
         runningBundleIdentifiers: Set<String> = [],
+        homePath: String = FileManager.default.homeDirectoryForCurrentUser.standardizedFileURL.path,
+        excludingBundleID: String = Bundle.main.bundleIdentifier ?? defaultSelfBundleID,
         shouldContinue: @escaping @Sendable () -> Bool = { !Task.isCancelled }
     ) -> StorageCleanupSnapshot {
-        let home = FileManager.default.homeDirectoryForCurrentUser.standardizedFileURL
-        let homePath = home.path
-        let targets = makeTargets(homePath: homePath)
-        var categories: [String: (title: String, subtitle: String, symbol: String, items: [StorageCleanupItem])] = [
+        let categories = scanMergedCaches(
+            homePath: homePath,
+            runningBundleIdentifiers: runningBundleIdentifiers,
+            excludingBundleID: excludingBundleID,
+            shouldContinue: shouldContinue
+        )
+        return StorageCleanupSnapshot(categories: categories, scannedAt: Date())
+    }
+
+    // MARK: - Unified Concurrent Scan
+
+    static func scanUnified(
+        runningBundleIdentifiers: Set<String> = [],
+        homePath: String = FileManager.default.homeDirectoryForCurrentUser.standardizedFileURL.path,
+        appRoots: [URL]? = nil,
+        bigFileRoots: [URL]? = nil,
+        excludingBundleID: String = Bundle.main.bundleIdentifier ?? defaultSelfBundleID,
+        excludingBundlePath: String = Bundle.main.bundleURL.standardizedFileURL.path,
+        skipProtectedUserFolders: Bool = false,
+        shouldContinue: @escaping @Sendable () -> Bool = { !Task.isCancelled }
+    ) async -> UnifiedCleanupSnapshot {
+        let resolvedAppRoots = appRoots ?? [
+            URL(fileURLWithPath: "/Applications", isDirectory: true),
+            URL(fileURLWithPath: homePath, isDirectory: true).appendingPathComponent("Applications", isDirectory: true)
+        ]
+        let defaultBigFolderNames = skipProtectedUserFolders
+            ? ["Movies", "Pictures"]
+            : ["Downloads", "Documents", "Desktop", "Movies", "Pictures"]
+        let resolvedBigRoots = bigFileRoots ?? defaultBigFolderNames.map {
+            URL(fileURLWithPath: homePath, isDirectory: true).appendingPathComponent($0, isDirectory: true)
+        }
+
+        async let cacheTask = Task.detached(priority: .utility) {
+            scanMergedCaches(
+                homePath: homePath,
+                runningBundleIdentifiers: runningBundleIdentifiers,
+                excludingBundleID: excludingBundleID,
+                skipProtectedUserFolders: skipProtectedUserFolders,
+                shouldContinue: shouldContinue
+            )
+        }.value
+
+        async let aiTask = scanAIData(homePath: homePath, shouldContinue: shouldContinue)
+        async let bigTask = scanBigFiles(
+            roots: resolvedBigRoots,
+            minBytes: BigFileThreshold.mb50.rawValue,
+            homePath: homePath,
+            shouldContinue: shouldContinue
+        )
+        async let appsTask = scanApps(
+            appRoots: resolvedAppRoots,
+            homePath: homePath,
+            excludingBundleID: excludingBundleID,
+            excludingPath: excludingBundlePath,
+            skipProtectedUserFolders: skipProtectedUserFolders,
+            shouldContinue: shouldContinue
+        )
+        async let auxTask = Task.detached(priority: .utility) {
+            computeAuxDiskStats(
+                homePath: homePath,
+                skipProtectedUserFolders: skipProtectedUserFolders,
+                shouldContinue: shouldContinue
+            )
+        }.value
+
+        let (cacheCategories, aiItems, bigItems, appItems, auxStats) = await (
+            cacheTask, aiTask, bigTask, appsTask, auxTask
+        )
+
+        return UnifiedCleanupSnapshot(
+            cacheCategories: cacheCategories,
+            apps: appItems.sorted { $0.bytes > $1.bytes },
+            bigFiles: bigItems.sorted { $0.bytes > $1.bytes },
+            aiData: aiItems.sorted { $0.bytes > $1.bytes },
+            auxStats: auxStats,
+            scannedAt: Date(),
+            skippedProtectedFolders: skipProtectedUserFolders
+        )
+    }
+
+    // MARK: - 1. Merged Cache Scanner (Union & Deduplicated)
+
+    static func scanMergedCaches(
+        homePath: String = FileManager.default.homeDirectoryForCurrentUser.standardizedFileURL.path,
+        runningBundleIdentifiers: Set<String> = [],
+        excludingBundleID: String = Bundle.main.bundleIdentifier ?? defaultSelfBundleID,
+        skipProtectedUserFolders: Bool = false,
+        shouldContinue: @escaping @Sendable () -> Bool = { !Task.isCancelled }
+    ) -> [StorageCleanupCategory] {
+        let normalizedHome = URL(fileURLWithPath: homePath).standardizedFileURL.path
+        let fm = FileManager.default
+        let xcodeRunning = runningBundleIdentifiers.contains("com.apple.dt.Xcode")
+
+        var buckets: [String: (title: String, subtitle: String, symbol: String, items: [StorageCleanupItem])] = [
+            "developerCaches": ("开发工具缓存", "Xcode、模拟器、Homebrew 与包管理器缓存", "hammer.fill", []),
             "userCaches": ("应用缓存", "~/Library/Caches 中可重建的缓存", "shippingbox.fill", []),
             "browserCaches": ("浏览器缓存", "Safari、Chrome、Edge、Firefox 等缓存", "safari.fill", []),
-            "developerCaches": ("开发工具缓存", "Xcode DerivedData、模拟器和包管理器缓存", "hammer.fill", []),
-            "logs": ("日志与诊断", "旧的应用日志和崩溃报告", "doc.text.magnifyingglass", []),
+            "logs": ("日志与诊断", "应用日志与崩溃诊断报告", "doc.text.magnifyingglass", []),
             "downloads": ("未完成下载", "Downloads 中未完成的临时下载文件", "arrow.down.circle.fill", [])
         ]
-        var seen = Set<String>()
+
+        var seenPaths = Set<String>()
         var traversalBudget = maxTraversalFiles
 
-        for target in targets {
+        // 1A. 开发工具缓存（母版 + Super Monitor 完整并集，优先归类以赋予友好名称与安全标记）
+        var existingDevSpecs: [(spec: DevCacheSpec, url: URL)] = []
+        for spec in developerCacheSpecs {
             guard shouldContinue() else { break }
-            guard !targetIsActive(target.path, runningBundleIdentifiers: runningBundleIdentifiers) else { continue }
-            guard let root = safeURL(path: target.path, homePath: homePath) else { continue }
-            let urls = matchingURLs(root: root, mode: target.mode)
-            let measuredSizes = measureSizes(of: urls, shouldContinue: shouldContinue)
-            for url in urls {
-                if !shouldContinue() { break }
-                if target.categoryID == "userCaches",
-                   genericCacheExclusions.contains(url.lastPathComponent) {
-                    continue
-                }
-                if target.categoryID == "userCaches",
-                   runningBundleIdentifiers.contains(url.lastPathComponent) {
-                    continue
-                }
-                guard seen.insert(url.path).inserted else { continue }
-                guard let item = makeItem(
-                    url: url,
-                    categoryID: target.categoryID,
-                    homePath: homePath,
-                    measuredBytes: measuredSizes[url.path],
+            let fullPath = normalizedHome + "/" + spec.relPath
+            guard isSafeUserPath(fullPath, homePath: normalizedHome) else { continue }
+            var isDir: ObjCBool = false
+            guard fm.fileExists(atPath: fullPath, isDirectory: &isDir), isDir.boolValue else { continue }
+            let url = URL(fileURLWithPath: fullPath, isDirectory: true).standardizedFileURL
+            if (try? url.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink) == true { continue }
+            existingDevSpecs.append((spec, url))
+        }
+        let devSizes = measureSizes(of: existingDevSpecs.map(\.url), shouldContinue: shouldContinue)
+        for pair in existingDevSpecs {
+            guard shouldContinue() else { break }
+            let stdPath = pair.url.path
+            guard seenPaths.insert(stdPath).inserted else { continue }
+            let bytes = devSizes[stdPath] ?? size(
+                of: pair.url,
+                isDirectory: true,
+                shouldContinue: shouldContinue,
+                traversalBudget: &traversalBudget
+            )
+            guard bytes >= minGenericCacheBytes else { continue }
+            let isSafe = pair.spec.safeByDefault && !(pair.spec.guardedByXcode && xcodeRunning)
+            let subtitleSuffix = (pair.spec.guardedByXcode && xcodeRunning) ? " · Xcode 运行中" : ""
+            buckets["developerCaches"]?.items.append(
+                StorageCleanupItem(
+                    id: stdPath,
+                    categoryID: "developerCaches",
+                    path: stdPath,
+                    name: pair.spec.title,
+                    bytes: bytes,
+                    isDirectory: true,
+                    tab: .cache,
+                    subtitle: abbreviateHomePath(stdPath, homePath: normalizedHome) + subtitleSuffix,
+                    relatedPaths: [],
+                    isSafeAutoSelect: isSafe,
+                    badge: pair.spec.badge,
+                    bundleID: nil
+                )
+            )
+        }
+
+        // 1B. 浏览器缓存（跳过正在运行的浏览器，保留母版安全边界）
+        for rule in browserCacheRules {
+            guard shouldContinue() else { break }
+            guard !runningBundleIdentifiers.contains(rule.bundleID) else { continue }
+            let rootPath = normalizedHome + "/" + rule.relPath
+            guard let rootURL = safeDirectoryURL(path: rootPath, homePath: normalizedHome) else { continue }
+            let children = directChildren(of: rootURL, skipsHidden: false)
+            let measured = measureSizes(of: children, shouldContinue: shouldContinue)
+            for child in children {
+                guard shouldContinue() else { break }
+                let stdPath = child.standardizedFileURL.path
+                guard seenPaths.insert(stdPath).inserted else { continue }
+                guard let item = makeCacheItem(
+                    url: child,
+                    categoryID: "browserCaches",
+                    displayName: "\(rule.title) · \(child.lastPathComponent)",
+                    homePath: normalizedHome,
+                    measuredBytes: measured[child.path] ?? measured[stdPath],
+                    isSafeAutoSelect: true,
+                    badge: "浏览器",
                     shouldContinue: shouldContinue,
                     traversalBudget: &traversalBudget
                 ) else { continue }
-                guard item.bytes > 0 else { continue }
-                guard categories[target.categoryID] != nil else { continue }
-                guard categories[target.categoryID]!.items.count < maxItems else { continue }
-                categories[target.categoryID]!.items.append(item)
+                guard item.bytes > 0, (buckets["browserCaches"]?.items.count ?? 0) < maxItemsPerCategory else { continue }
+                buckets["browserCaches"]?.items.append(item)
             }
         }
 
-        let output = categories.compactMap { key, value -> StorageCleanupCategory? in
+        // 1C. 用户应用缓存 ~/Library/Caches（排除自身、运行中应用、系统同步与已被开发/浏览器接管的目录）
+        if shouldContinue(),
+           let cachesRoot = safeDirectoryURL(path: normalizedHome + "/Library/Caches", homePath: normalizedHome) {
+            let children = directChildren(of: cachesRoot, skipsHidden: true)
+            let filtered = children.filter { url in
+                let name = url.lastPathComponent
+                if name == excludingBundleID || name == defaultSelfBundleID { return false }
+                if name.hasPrefix("com.apple.bird") || genericCacheExclusions.contains(name) { return false }
+                if runningBundleIdentifiers.contains(name) { return false }
+                return true
+            }
+            let measured = measureSizes(of: filtered, shouldContinue: shouldContinue)
+            for child in filtered {
+                guard shouldContinue() else { break }
+                let stdPath = child.standardizedFileURL.path
+                guard seenPaths.insert(stdPath).inserted else { continue }
+                guard let item = makeCacheItem(
+                    url: child,
+                    categoryID: "userCaches",
+                    displayName: child.lastPathComponent,
+                    homePath: normalizedHome,
+                    measuredBytes: measured[child.path] ?? measured[stdPath],
+                    isSafeAutoSelect: true,
+                    badge: nil,
+                    shouldContinue: shouldContinue,
+                    traversalBudget: &traversalBudget
+                ) else { continue }
+                guard item.bytes > 0, (buckets["userCaches"]?.items.count ?? 0) < maxItemsPerCategory else { continue }
+                buckets["userCaches"]?.items.append(item)
+            }
+        }
+
+        // 1D. 日志与诊断
+        let logRoots = [
+            normalizedHome + "/Library/Logs",
+            normalizedHome + "/Library/Logs/CoreSimulator",
+            normalizedHome + "/Library/DiagnosticReports"
+        ]
+        for logRootPath in logRoots {
+            guard shouldContinue() else { break }
+            guard let rootURL = safeDirectoryURL(path: logRootPath, homePath: normalizedHome) else { continue }
+            let children = directChildren(of: rootURL, skipsHidden: false)
+            let measured = measureSizes(of: children, shouldContinue: shouldContinue)
+            for child in children {
+                guard shouldContinue() else { break }
+                let stdPath = child.standardizedFileURL.path
+                guard seenPaths.insert(stdPath).inserted else { continue }
+                guard let item = makeCacheItem(
+                    url: child,
+                    categoryID: "logs",
+                    displayName: child.lastPathComponent,
+                    homePath: normalizedHome,
+                    measuredBytes: measured[child.path] ?? measured[stdPath],
+                    isSafeAutoSelect: true,
+                    badge: "日志",
+                    shouldContinue: shouldContinue,
+                    traversalBudget: &traversalBudget
+                ) else { continue }
+                guard item.bytes > 0, (buckets["logs"]?.items.count ?? 0) < maxItemsPerCategory else { continue }
+                buckets["logs"]?.items.append(item)
+            }
+        }
+
+        // 1E. 未完成下载（未授予完全磁盘访问时跳过 Downloads，避免触发系统目录授权弹窗）
+        if !skipProtectedUserFolders,
+           shouldContinue(),
+           let downloadsURL = safeDirectoryURL(path: normalizedHome + "/Downloads", homePath: normalizedHome) {
+            let suffixes = [".download", ".crdownload", ".part", ".tmp"]
+            let matches = directChildren(of: downloadsURL, skipsHidden: false).filter { url in
+                let lower = url.lastPathComponent.lowercased()
+                return suffixes.contains { lower.hasSuffix($0) }
+            }
+            let measured = measureSizes(of: matches, shouldContinue: shouldContinue)
+            for child in matches {
+                guard shouldContinue() else { break }
+                let stdPath = child.standardizedFileURL.path
+                guard seenPaths.insert(stdPath).inserted else { continue }
+                guard let item = makeCacheItem(
+                    url: child,
+                    categoryID: "downloads",
+                    displayName: child.lastPathComponent,
+                    homePath: normalizedHome,
+                    measuredBytes: measured[child.path] ?? measured[stdPath],
+                    isSafeAutoSelect: true,
+                    badge: "临时",
+                    shouldContinue: shouldContinue,
+                    traversalBudget: &traversalBudget
+                ) else { continue }
+                guard item.bytes > 0, (buckets["downloads"]?.items.count ?? 0) < maxItemsPerCategory else { continue }
+                buckets["downloads"]?.items.append(item)
+            }
+        }
+
+        return buckets.compactMap { id, value -> StorageCleanupCategory? in
             guard !value.items.isEmpty else { return nil }
             return StorageCleanupCategory(
-                id: key,
+                id: id,
                 title: value.title,
                 subtitle: value.subtitle,
                 symbol: value.symbol,
@@ -118,55 +642,421 @@ enum StorageCleanupService {
             )
         }
         .sorted { $0.bytes > $1.bytes }
-        return StorageCleanupSnapshot(categories: output, scannedAt: Date())
     }
 
+    // MARK: - 2. AI Data Scanner
+
+    static func scanAIData(
+        homePath: String = FileManager.default.homeDirectoryForCurrentUser.standardizedFileURL.path,
+        shouldContinue: @escaping @Sendable () -> Bool = { !Task.isCancelled }
+    ) async -> [StorageCleanupItem] {
+        let normalizedHome = URL(fileURLWithPath: homePath).standardizedFileURL.path
+        let fm = FileManager.default
+
+        struct Target: Sendable {
+            let url: URL
+            let spec: AIDataSpec
+        }
+
+        var targets: [Target] = []
+        for spec in aiDataSpecs {
+            guard shouldContinue() else { break }
+            let full = normalizedHome + "/" + spec.relPath
+            guard isSafeUserPath(full, homePath: normalizedHome) else { continue }
+            var isDir: ObjCBool = false
+            if fm.fileExists(atPath: full, isDirectory: &isDir), isDir.boolValue {
+                let url = URL(fileURLWithPath: full, isDirectory: true).standardizedFileURL
+                if (try? url.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink) == true { continue }
+                targets.append(Target(url: url, spec: spec))
+            }
+        }
+
+        return await mapConcurrent(targets, maxConcurrency: 6, shouldContinue: shouldContinue) { target in
+            let stdPath = target.url.path
+            let bytes = fileOrDirectorySize(target.url, shouldContinue: shouldContinue)
+            guard bytes > 0 else { return nil }
+            return StorageCleanupItem(
+                id: stdPath,
+                categoryID: "aiData",
+                path: stdPath,
+                name: target.spec.title,
+                bytes: bytes,
+                isDirectory: true,
+                tab: .ai,
+                subtitle: abbreviateHomePath(stdPath, homePath: normalizedHome),
+                relatedPaths: [],
+                isSafeAutoSelect: target.spec.safe,
+                badge: target.spec.badge,
+                bundleID: nil
+            )
+        }
+    }
+
+    // MARK: - 3. Big File Scanner
+
+    static func scanBigFiles(
+        roots: [URL],
+        minBytes: Int64 = BigFileThreshold.mb50.rawValue,
+        homePath: String = FileManager.default.homeDirectoryForCurrentUser.standardizedFileURL.path,
+        shouldContinue: @escaping @Sendable () -> Bool = { !Task.isCancelled }
+    ) async -> [StorageCleanupItem] {
+        let normalizedHome = URL(fileURLWithPath: homePath).standardizedFileURL.path
+        let nested = await mapConcurrent(roots, maxConcurrency: 5, shouldContinue: shouldContinue) { root -> [StorageCleanupItem]? in
+            enumerateBigFiles(in: root, minBytes: minBytes, homePath: normalizedHome, shouldContinue: shouldContinue)
+        }
+        var seen = Set<String>()
+        var result: [StorageCleanupItem] = []
+        for list in nested {
+            for item in list where seen.insert(item.id).inserted {
+                result.append(item)
+            }
+        }
+        return result.sorted { $0.bytes > $1.bytes }
+    }
+
+    private static func enumerateBigFiles(
+        in root: URL,
+        minBytes: Int64,
+        homePath: String,
+        shouldContinue: @escaping @Sendable () -> Bool
+    ) -> [StorageCleanupItem] {
+        guard shouldContinue(), FileManager.default.fileExists(atPath: root.path) else { return [] }
+        let keys: Set<URLResourceKey> = [
+            .isRegularFileKey,
+            .isSymbolicLinkKey,
+            .totalFileAllocatedSizeKey,
+            .fileAllocatedSizeKey,
+            .fileSizeKey
+        ]
+        guard let enumerator = FileManager.default.enumerator(
+            at: root,
+            includingPropertiesForKeys: Array(keys),
+            options: [.skipsHiddenFiles, .skipsPackageDescendants],
+            errorHandler: { _, _ in true }
+        ) else { return [] }
+
+        var found: [StorageCleanupItem] = []
+        var counter = 0
+        for case let fileURL as URL in enumerator {
+            counter += 1
+            if counter & 127 == 0, !shouldContinue() { break }
+            guard let values = try? fileURL.resourceValues(forKeys: keys) else { continue }
+            if values.isSymbolicLink == true {
+                enumerator.skipDescendants()
+                continue
+            }
+            if values.isRegularFile == true {
+                let bytes = Int64(values.totalFileAllocatedSize ?? values.fileAllocatedSize ?? values.fileSize ?? 0)
+                if bytes >= minBytes {
+                    let stdPath = fileURL.standardizedFileURL.path
+                    found.append(
+                        StorageCleanupItem(
+                            id: stdPath,
+                            categoryID: "bigFiles",
+                            path: stdPath,
+                            name: fileURL.lastPathComponent,
+                            bytes: bytes,
+                            isDirectory: false,
+                            tab: .bigFiles,
+                            subtitle: abbreviateHomePath(stdPath, homePath: homePath),
+                            relatedPaths: [],
+                            isSafeAutoSelect: false,
+                            badge: nil,
+                            bundleID: nil
+                        )
+                    )
+                }
+            }
+        }
+        return found
+    }
+
+    // MARK: - 4. App Uninstaller & Residual Scanner
+
+    static func isProtectedApp(
+        url: URL,
+        bundleID: String,
+        excludingBundleID: String,
+        excludingPath: String
+    ) -> Bool {
+        let stdPath = url.standardizedFileURL.path
+        if !excludingPath.isEmpty && stdPath == excludingPath { return true }
+        if !bundleID.isEmpty && (bundleID == excludingBundleID || bundleID == defaultSelfBundleID) { return true }
+        if stdPath.hasPrefix("/System/") { return true }
+        // 保护系统核心 Apple 内置应用（如 Safari 等位于 /Applications 的只读/系统核心 App）
+        if bundleID.hasPrefix("com.apple.") { return true }
+        return false
+    }
+
+    static func scanApps(
+        appRoots: [URL],
+        homePath: String = FileManager.default.homeDirectoryForCurrentUser.standardizedFileURL.path,
+        excludingBundleID: String = Bundle.main.bundleIdentifier ?? defaultSelfBundleID,
+        excludingPath: String = Bundle.main.bundleURL.standardizedFileURL.path,
+        skipProtectedUserFolders: Bool = false,
+        shouldContinue: @escaping @Sendable () -> Bool = { !Task.isCancelled }
+    ) async -> [StorageCleanupItem] {
+        let fm = FileManager.default
+        let normalizedHome = URL(fileURLWithPath: homePath).standardizedFileURL.path
+        let normalizedSelfPath = excludingPath.isEmpty ? "" : URL(fileURLWithPath: excludingPath).standardizedFileURL.path
+
+        var appURLs: [URL] = []
+        var seen = Set<String>()
+        for root in appRoots {
+            guard shouldContinue() else { break }
+            guard let list = try? fm.contentsOfDirectory(
+                at: root,
+                includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey],
+                options: [.skipsHiddenFiles]
+            ) else { continue }
+            for url in list where url.pathExtension.lowercased() == "app" {
+                if (try? url.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink) == true { continue }
+                let stdPath = url.standardizedFileURL.path
+                if !normalizedSelfPath.isEmpty && stdPath == normalizedSelfPath { continue }
+                if seen.insert(stdPath).inserted {
+                    appURLs.append(url)
+                }
+            }
+        }
+
+        return await mapConcurrent(appURLs, maxConcurrency: 6, shouldContinue: shouldContinue) { appURL in
+            let stdPath = appURL.standardizedFileURL.path
+            let bundle = Bundle(url: appURL)
+            let bundleID = bundle?.bundleIdentifier ?? ""
+            if isProtectedApp(
+                url: appURL,
+                bundleID: bundleID,
+                excludingBundleID: excludingBundleID,
+                excludingPath: normalizedSelfPath
+            ) {
+                return nil
+            }
+
+            let rawName = (bundle?.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String)
+                ?? (bundle?.object(forInfoDictionaryKey: "CFBundleName") as? String)
+                ?? appURL.deletingPathExtension().lastPathComponent
+
+            let appSize = fileOrDirectorySize(appURL, shouldContinue: shouldContinue)
+            guard appSize > 0 else { return nil }
+
+            let residuals = findAppResiduals(
+                bundleID: bundleID,
+                appName: rawName,
+                homePath: normalizedHome,
+                includeAppContainers: !skipProtectedUserFolders,
+                shouldContinue: shouldContinue
+            )
+            let totalSize = appSize + residuals.totalBytes
+            let badge: String? = residuals.paths.isEmpty ? nil : "含残留 \(residuals.paths.count) 项"
+
+            let subtitle: String
+            let idPart = bundleID.isEmpty ? abbreviateHomePath(stdPath, homePath: normalizedHome) : bundleID
+            if residuals.totalBytes > 0 {
+                subtitle = "\(idPart) · 本体 \(formatStorageBytes(appSize)) + 残留 \(formatStorageBytes(residuals.totalBytes))"
+            } else {
+                subtitle = idPart
+            }
+
+            return StorageCleanupItem(
+                id: stdPath,
+                categoryID: "apps",
+                path: stdPath,
+                name: rawName,
+                bytes: totalSize,
+                isDirectory: true,
+                tab: .apps,
+                subtitle: subtitle,
+                relatedPaths: residuals.paths,
+                isSafeAutoSelect: false,
+                badge: badge,
+                bundleID: bundleID.isEmpty ? nil : bundleID
+            )
+        }
+    }
+
+    static func findAppResiduals(
+        bundleID: String,
+        appName: String,
+        homePath: String = FileManager.default.homeDirectoryForCurrentUser.standardizedFileURL.path,
+        includeAppContainers: Bool = true,
+        shouldContinue: @escaping @Sendable () -> Bool = { !Task.isCancelled }
+    ) -> (paths: [String], totalBytes: Int64) {
+        guard !bundleID.isEmpty, !bundleID.hasPrefix("com.apple.") else {
+            return ([], 0)
+        }
+        let normalizedHome = URL(fileURLWithPath: homePath).standardizedFileURL.path
+        let fm = FileManager.default
+        var candidates: [String] = [
+            "\(normalizedHome)/Library/Application Support/\(bundleID)",
+            "\(normalizedHome)/Library/Caches/\(bundleID)",
+            "\(normalizedHome)/Library/Preferences/\(bundleID).plist",
+            "\(normalizedHome)/Library/Saved Application State/\(bundleID).savedState",
+            "\(normalizedHome)/Library/HTTPStorages/\(bundleID)",
+            "\(normalizedHome)/Library/WebKit/\(bundleID)"
+        ]
+        if includeAppContainers {
+            candidates.insert("\(normalizedHome)/Library/Containers/\(bundleID)", at: 3)
+        }
+        let trimmedName = appName.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmedName.count >= 3, !trimmedName.contains("/") {
+            candidates.append("\(normalizedHome)/Library/Application Support/\(trimmedName)")
+        }
+
+        var foundPaths: [String] = []
+        var seen = Set<String>()
+        var totalBytes: Int64 = 0
+
+        for path in candidates {
+            guard shouldContinue() else { break }
+            let std = URL(fileURLWithPath: path).standardizedFileURL.path
+            guard isSafeUserPath(std, homePath: normalizedHome),
+                  seen.insert(std).inserted,
+                  fm.fileExists(atPath: std) else { continue }
+            let url = URL(fileURLWithPath: std)
+            if (try? url.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink) == true { continue }
+            let bytes = fileOrDirectorySize(url, shouldContinue: shouldContinue)
+            foundPaths.append(std)
+            totalBytes += bytes
+        }
+        return (foundPaths, totalBytes)
+    }
+
+    // MARK: - 5. Aux Disk Stats (Volume + Trash + Xcode DerivedData)
+
+    static func computeAuxDiskStats(
+        homePath: String = FileManager.default.homeDirectoryForCurrentUser.standardizedFileURL.path,
+        skipProtectedUserFolders: Bool = false,
+        shouldContinue: @escaping @Sendable () -> Bool = { !Task.isCancelled }
+    ) -> DiskAuxStats {
+        let normalizedHome = URL(fileURLWithPath: homePath).standardizedFileURL.path
+        let homeURL = URL(fileURLWithPath: normalizedHome)
+        var stats = DiskAuxStats()
+
+        let keys: Set<URLResourceKey> = [
+            .volumeTotalCapacityKey,
+            .volumeAvailableCapacityForImportantUsageKey,
+            .volumeAvailableCapacityKey
+        ]
+        if let values = try? homeURL.resourceValues(forKeys: keys) {
+            stats.totalBytes = Int64(values.volumeTotalCapacity ?? 0)
+            stats.freeBytes = values.volumeAvailableCapacityForImportantUsage
+                ?? Int64(values.volumeAvailableCapacity ?? 0)
+        }
+
+        let fm = FileManager.default
+        let trashPath = normalizedHome + "/.Trash"
+        if skipProtectedUserFolders {
+            stats.trashRequiresFDA = true
+        } else {
+            do {
+                let entries = try fm.contentsOfDirectory(atPath: trashPath)
+                stats.trashCount = entries.count
+                for name in entries {
+                    guard shouldContinue() else { break }
+                    stats.trashBytes += fileOrDirectorySize(
+                        URL(fileURLWithPath: trashPath + "/" + name),
+                        shouldContinue: shouldContinue
+                    )
+                }
+            } catch let error as NSError {
+                if error.domain == NSCocoaErrorDomain && error.code == NSFileReadNoPermissionError
+                    || (error.domain == NSPOSIXErrorDomain && (error.code == Int(EPERM) || error.code == Int(EACCES))) {
+                    stats.trashRequiresFDA = true
+                }
+            }
+        }
+
+        let derivedPath = normalizedHome + "/Library/Developer/Xcode/DerivedData"
+        var isDir: ObjCBool = false
+        if shouldContinue(), fm.fileExists(atPath: derivedPath, isDirectory: &isDir), isDir.boolValue {
+            stats.xcodeDerivedDataBytes = fileOrDirectorySize(
+                URL(fileURLWithPath: derivedPath),
+                shouldContinue: shouldContinue
+            )
+        }
+        return stats
+    }
+
+    // MARK: - 6. Safe Removal, Uninstall & Maintenance Actions
+
+    /// 安全将选中条目移入废纸篓；卸载应用时会先关闭对应运行实例并将关联残留一并移入废纸篓。
     static func remove(
         items: [StorageCleanupItem],
         runningBundleIdentifiers: Set<String> = [],
+        homePath: String = FileManager.default.homeDirectoryForCurrentUser.standardizedFileURL.path,
+        excludingBundleID: String = Bundle.main.bundleIdentifier ?? defaultSelfBundleID,
+        excludingBundlePath: String = Bundle.main.bundleURL.standardizedFileURL.path,
         shouldContinue: @escaping @Sendable () -> Bool = { !Task.isCancelled }
     ) -> StorageCleanupResult {
-        let homePath = FileManager.default.homeDirectoryForCurrentUser.standardizedFileURL.path
+        let normalizedHome = URL(fileURLWithPath: homePath).standardizedFileURL.path
+        let normalizedSelfPath = excludingBundlePath.isEmpty ? "" : URL(fileURLWithPath: excludingBundlePath).standardizedFileURL.path
         let fileManager = FileManager.default
+        var removedIDs = Set<String>()
         var removedCount = 0
         var reclaimedBytes: Int64 = 0
         var skippedCount = 0
         var errors: [String] = []
-        var paths = Set<String>()
+        var processedPaths = Set<String>()
 
-        // 若同时选中了目录和目录内的项目，只处理目录，避免重复移动。
+        // 若同时选中目录与其内部子项，先处理外层目录避免重复移动
         let sorted = items.sorted { $0.path.count < $1.path.count }
         for item in sorted {
-            if !shouldContinue() { break }
-            guard paths.insert(item.path).inserted else { continue }
-            guard isSafePath(item.path, homePath: homePath) else {
+            guard shouldContinue() else { break }
+            let stdPath = URL(fileURLWithPath: item.path).standardizedFileURL.path
+            guard processedPaths.insert(stdPath).inserted else { continue }
+
+            if item.tab == .apps {
+                guard isSafeAppRemovalPath(
+                    stdPath,
+                    bundleID: item.bundleID ?? "",
+                    homePath: normalizedHome,
+                    excludingBundleID: excludingBundleID,
+                    excludingPath: normalizedSelfPath
+                ) else {
+                    skippedCount += 1
+                    continue
+                }
+            } else {
+                guard isSafeUserPath(stdPath, homePath: normalizedHome) else {
+                    skippedCount += 1
+                    continue
+                }
+                if isCacheItemActive(item, runningBundleIdentifiers: runningBundleIdentifiers) {
+                    skippedCount += 1
+                    continue
+                }
+                if processedPaths.contains(where: { $0 != stdPath && stdPath.hasPrefix($0 + "/") }) {
+                    skippedCount += 1
+                    continue
+                }
+            }
+
+            let url = URL(fileURLWithPath: stdPath, isDirectory: item.isDirectory)
+            guard fileManager.fileExists(atPath: stdPath) else {
                 skippedCount += 1
                 continue
             }
-            if isItemActive(item, runningBundleIdentifiers: runningBundleIdentifiers) {
-                skippedCount += 1
-                continue
-            }
-            if paths.contains(where: { item.path.hasPrefix($0 + "/") }) {
-                skippedCount += 1
-                continue
-            }
-            let url = URL(fileURLWithPath: item.path, isDirectory: item.isDirectory)
-            guard fileManager.fileExists(atPath: item.path) else {
-                skippedCount += 1
-                continue
-            }
-            // 只移入废纸篓；失败时不降级为永久删除。
+
             do {
                 var resultingURL: NSURL?
                 try fileManager.trashItem(at: url, resultingItemURL: &resultingURL)
+                removedIDs.insert(item.id)
                 removedCount += 1
                 reclaimedBytes += item.bytes
+
+                for extra in item.relatedPaths {
+                    let stdExtra = URL(fileURLWithPath: extra).standardizedFileURL.path
+                    guard isSafeUserPath(stdExtra, homePath: normalizedHome),
+                          stdExtra.hasPrefix(normalizedHome + "/Library/"),
+                          fileManager.fileExists(atPath: stdExtra) else { continue }
+                    try? fileManager.trashItem(at: URL(fileURLWithPath: stdExtra), resultingItemURL: nil)
+                }
             } catch {
                 errors.append("\(item.name)：\(error.localizedDescription)")
             }
         }
         return StorageCleanupResult(
+            removedIDs: removedIDs,
             removedCount: removedCount,
             reclaimedBytes: reclaimedBytes,
             skippedCount: skippedCount,
@@ -174,71 +1064,196 @@ enum StorageCleanupService {
         )
     }
 
-    private static func makeTargets(homePath: String) -> [StorageCleanupTarget] {
-        func path(_ components: String...) -> String {
-            components.reduce(homePath) { URL(fileURLWithPath: $0).appendingPathComponent($1).path }
-        }
-
-        // 这些目标均来自 Mole 的用户级 clean 目标；不会触碰系统目录、应用本体、
-        // 文档、照片、项目源文件、虚拟机镜像或账号数据。
-        return [
-            StorageCleanupTarget(categoryID: "userCaches", path: path("Library", "Caches"), mode: .directChildren),
-            StorageCleanupTarget(categoryID: "browserCaches", path: path("Library", "Caches", "com.apple.Safari"), mode: .directChildren),
-            StorageCleanupTarget(categoryID: "browserCaches", path: path("Library", "Caches", "Google", "Chrome"), mode: .directChildren),
-            StorageCleanupTarget(categoryID: "browserCaches", path: path("Library", "Caches", "com.microsoft.edgemac"), mode: .directChildren),
-            StorageCleanupTarget(categoryID: "browserCaches", path: path("Library", "Caches", "org.mozilla.firefox"), mode: .directChildren),
-            StorageCleanupTarget(categoryID: "browserCaches", path: path("Library", "Caches", "BraveSoftware", "Brave-Browser"), mode: .directChildren),
-            StorageCleanupTarget(categoryID: "browserCaches", path: path("Library", "Caches", "Arc"), mode: .directChildren),
-            StorageCleanupTarget(categoryID: "browserCaches", path: path("Library", "Caches", "com.vivaldi.Vivaldi"), mode: .directChildren),
-            StorageCleanupTarget(categoryID: "developerCaches", path: path("Library", "Developer", "Xcode", "DerivedData"), mode: .directChildren),
-            StorageCleanupTarget(categoryID: "developerCaches", path: path("Library", "Developer", "CoreSimulator", "Caches"), mode: .directChildren),
-            StorageCleanupTarget(categoryID: "developerCaches", path: path("Library", "Caches", "org.swift.swiftpm"), mode: .directChildren),
-            StorageCleanupTarget(categoryID: "developerCaches", path: path("Library", "Caches", "CocoaPods"), mode: .directChildren),
-            StorageCleanupTarget(categoryID: "developerCaches", path: path("Library", "pnpm", "store"), mode: .directChildren),
-            StorageCleanupTarget(categoryID: "developerCaches", path: path(".npm", "_cacache"), mode: .directChildren),
-            StorageCleanupTarget(categoryID: "developerCaches", path: path(".cache", "pip"), mode: .directChildren),
-            StorageCleanupTarget(categoryID: "developerCaches", path: path(".cache", "uv"), mode: .directChildren),
-            StorageCleanupTarget(categoryID: "developerCaches", path: path(".cache", "yarn"), mode: .directChildren),
-            StorageCleanupTarget(categoryID: "developerCaches", path: path(".gradle", "caches"), mode: .directChildren),
-            StorageCleanupTarget(categoryID: "developerCaches", path: path(".cargo", "registry", "cache"), mode: .directChildren),
-            StorageCleanupTarget(categoryID: "developerCaches", path: path("Library", "Caches", "Homebrew"), mode: .directChildren),
-            StorageCleanupTarget(categoryID: "logs", path: path("Library", "Logs"), mode: .directChildren),
-            StorageCleanupTarget(categoryID: "logs", path: path("Library", "Logs", "CoreSimulator"), mode: .directChildren),
-            StorageCleanupTarget(categoryID: "logs", path: path("Library", "DiagnosticReports"), mode: .directChildren),
-            StorageCleanupTarget(categoryID: "downloads", path: path("Downloads"), mode: .matchingSuffixes([".download", ".crdownload", ".part", ".tmp"]))
-        ]
-    }
-
-    private static let genericCacheExclusions: Set<String> = [
-        "Google", "BraveSoftware", "com.apple.Safari", "com.microsoft.edgemac",
-        "org.mozilla.firefox", "Homebrew", "Code", "CocoaPods", "Chromium",
-        "Arc", "com.vivaldi.Vivaldi", "org.swift.swiftpm", "CloudKit", "FamilyCircle"
-    ]
-
-    private static let browserCacheRules: [(pathMarker: String, bundleID: String)] = [
-        ("/Library/Caches/com.apple.Safari", "com.apple.Safari"),
-        ("/Library/Caches/Google/Chrome", "com.google.Chrome"),
-        ("/Library/Caches/com.microsoft.edgemac", "com.microsoft.edgemac"),
-        ("/Library/Caches/org.mozilla.firefox", "org.mozilla.firefox"),
-        ("/Library/Caches/BraveSoftware/Brave-Browser", "com.brave.Browser"),
-        ("/Library/Caches/Arc", "company.thebrowser.Browser"),
-        ("/Library/Caches/com.vivaldi.Vivaldi", "com.vivaldi.Vivaldi")
-    ]
-
-    private static func targetIsActive(
-        _ path: String,
-        runningBundleIdentifiers: Set<String>
-    ) -> Bool {
-        let blocked: [(String, String)] = browserCacheRules + [
-            ("/Library/Developer/Xcode/DerivedData", "com.apple.dt.Xcode"),
-            ("/Library/Developer/CoreSimulator/Caches", "com.apple.dt.Xcode")
-        ]
-        return blocked.contains { suffix, bundleID in
-            path.hasSuffix(suffix) && runningBundleIdentifiers.contains(bundleID)
+    @MainActor
+    static func terminateAppsBeforeUninstall(_ items: [StorageCleanupItem]) {
+        let appTargets = items.filter { $0.tab == .apps }
+        guard !appTargets.isEmpty else { return }
+        let appPaths = Set(appTargets.map { URL(fileURLWithPath: $0.path).standardizedFileURL.path })
+        let appBundles = Set(appTargets.compactMap(\.bundleID).filter { !$0.isEmpty && $0 != defaultSelfBundleID })
+        for running in NSWorkspace.shared.runningApplications where running != NSRunningApplication.current {
+            let matchURL = running.bundleURL.map { appPaths.contains($0.standardizedFileURL.path) } ?? false
+            let matchID = running.bundleIdentifier.map { appBundles.contains($0) } ?? false
+            if matchURL || matchID {
+                _ = running.terminate()
+            }
         }
     }
 
-    private static func isItemActive(
+    static func cleanXcodeDerivedData(
+        homePath: String = FileManager.default.homeDirectoryForCurrentUser.standardizedFileURL.path
+    ) -> DirectMaintenanceOutcome {
+        let normalizedHome = URL(fileURLWithPath: homePath).standardizedFileURL.path
+        let derivedPath = normalizedHome + "/Library/Developer/Xcode/DerivedData"
+        guard isSafeUserPath(derivedPath, homePath: normalizedHome) else {
+            return DirectMaintenanceOutcome(removedCount: 0, freedBytes: 0, failedCount: 1, usedFinderFallback: false, errorMessage: "路径安全校验未通过")
+        }
+        let fm = FileManager.default
+        guard let list = try? fm.contentsOfDirectory(atPath: derivedPath), !list.isEmpty else {
+            return DirectMaintenanceOutcome(removedCount: 0, freedBytes: 0, failedCount: 0, usedFinderFallback: false, errorMessage: nil)
+        }
+        var removed = 0
+        var freed: Int64 = 0
+        var failed = 0
+        for entry in list {
+            let url = URL(fileURLWithPath: derivedPath + "/" + entry)
+            let sz = fileOrDirectorySize(url)
+            do {
+                try fm.removeItem(at: url)
+                removed += 1
+                freed += sz
+            } catch {
+                failed += 1
+            }
+        }
+        return DirectMaintenanceOutcome(
+            removedCount: removed,
+            freedBytes: freed,
+            failedCount: failed,
+            usedFinderFallback: false,
+            errorMessage: nil
+        )
+    }
+
+    static func emptyTrash(
+        homePath: String = FileManager.default.homeDirectoryForCurrentUser.standardizedFileURL.path,
+        allowFinderFallback: Bool = true
+    ) -> DirectMaintenanceOutcome {
+        let normalizedHome = URL(fileURLWithPath: homePath).standardizedFileURL.path
+        let trashPath = normalizedHome + "/.Trash"
+        let fm = FileManager.default
+        if let list = try? fm.contentsOfDirectory(atPath: trashPath) {
+            var removed = 0
+            var freed: Int64 = 0
+            var failed = 0
+            for entry in list {
+                let url = URL(fileURLWithPath: trashPath + "/" + entry)
+                let sz = fileOrDirectorySize(url)
+                do {
+                    try fm.removeItem(at: url)
+                    removed += 1
+                    freed += sz
+                } catch {
+                    failed += 1
+                }
+            }
+            return DirectMaintenanceOutcome(
+                removedCount: removed,
+                freedBytes: freed,
+                failedCount: failed,
+                usedFinderFallback: false,
+                errorMessage: nil
+            )
+        }
+
+        guard allowFinderFallback else {
+            return DirectMaintenanceOutcome(
+                removedCount: 0,
+                freedBytes: 0,
+                failedCount: 1,
+                usedFinderFallback: false,
+                errorMessage: "无法读取废纸篓目录"
+            )
+        }
+
+        var errorDict: NSDictionary?
+        let script = NSAppleScript(source: "tell application \"Finder\" to empty the trash")
+        _ = script?.executeAndReturnError(&errorDict)
+        if errorDict == nil {
+            return DirectMaintenanceOutcome(
+                removedCount: 1,
+                freedBytes: 0,
+                failedCount: 0,
+                usedFinderFallback: true,
+                errorMessage: nil
+            )
+        }
+        return DirectMaintenanceOutcome(
+            removedCount: 0,
+            freedBytes: 0,
+            failedCount: 1,
+            usedFinderFallback: true,
+            errorMessage: "无法直接清空废纸篓，请在系统设置中授予完全磁盘访问或访达自动化权限"
+        )
+    }
+
+    // MARK: - Internal Helpers & Concurrency
+
+    static func mapConcurrent<Input: Sendable, Output: Sendable>(
+        _ inputs: [Input],
+        maxConcurrency: Int = 6,
+        shouldContinue: @escaping @Sendable () -> Bool = { !Task.isCancelled },
+        transform: @Sendable @escaping (Input) -> Output?
+    ) async -> [Output] {
+        guard !inputs.isEmpty, shouldContinue() else { return [] }
+        let limit = max(1, maxConcurrency)
+        return await withTaskGroup(of: Output?.self, returning: [Output].self) { group in
+            var iterator = inputs.makeIterator()
+            var active = 0
+            while active < limit, shouldContinue(), let next = iterator.next() {
+                active += 1
+                group.addTask {
+                    guard shouldContinue() else { return nil }
+                    return transform(next)
+                }
+            }
+            var results: [Output] = []
+            while let completed = await group.next() {
+                if let item = completed {
+                    results.append(item)
+                }
+                if shouldContinue(), let next = iterator.next() {
+                    group.addTask {
+                        guard shouldContinue() else { return nil }
+                        return transform(next)
+                    }
+                }
+            }
+            return results
+        }
+    }
+
+    static func fileOrDirectorySize(
+        _ url: URL,
+        shouldContinue: @escaping @Sendable () -> Bool = { !Task.isCancelled }
+    ) -> Int64 {
+        let keys: Set<URLResourceKey> = [
+            .isRegularFileKey,
+            .isDirectoryKey,
+            .isSymbolicLinkKey,
+            .totalFileAllocatedSizeKey,
+            .fileAllocatedSizeKey,
+            .fileSizeKey
+        ]
+        guard let rootValues = try? url.resourceValues(forKeys: keys) else { return 0 }
+        if rootValues.isSymbolicLink == true { return 0 }
+        if rootValues.isRegularFile == true && rootValues.isDirectory != true {
+            return Int64(rootValues.totalFileAllocatedSize ?? rootValues.fileAllocatedSize ?? rootValues.fileSize ?? 0)
+        }
+        guard let enumerator = FileManager.default.enumerator(
+            at: url,
+            includingPropertiesForKeys: Array(keys),
+            options: [],
+            errorHandler: { _, _ in true }
+        ) else { return 0 }
+
+        var total: Int64 = 0
+        var counter = 0
+        for case let fileURL as URL in enumerator {
+            counter += 1
+            if counter & 255 == 0, !shouldContinue() { return total }
+            guard let v = try? fileURL.resourceValues(forKeys: keys) else { continue }
+            if v.isSymbolicLink == true {
+                enumerator.skipDescendants()
+                continue
+            }
+            if v.isRegularFile == true {
+                total += Int64(v.totalFileAllocatedSize ?? v.fileAllocatedSize ?? v.fileSize ?? 0)
+            }
+        }
+        return total
+    }
+
+    private static func isCacheItemActive(
         _ item: StorageCleanupItem,
         runningBundleIdentifiers: Set<String>
     ) -> Bool {
@@ -246,57 +1261,60 @@ enum StorageCleanupService {
             return runningBundleIdentifiers.contains(item.name)
         }
         if item.categoryID == "browserCaches" {
-            return browserCacheRules.contains { marker, bundleID in
-                item.path.contains(marker) && runningBundleIdentifiers.contains(bundleID)
+            return browserCacheRules.contains { rule in
+                item.path.contains("/" + rule.relPath) && runningBundleIdentifiers.contains(rule.bundleID)
             }
-        }
-        if item.path.contains("/Library/Developer/Xcode/DerivedData/") ||
-            item.path.contains("/Library/Developer/CoreSimulator/Caches/") {
-            return runningBundleIdentifiers.contains("com.apple.dt.Xcode")
         }
         return false
     }
 
-    private static func matchingURLs(root: URL, mode: StorageCleanupTarget.Mode) -> [URL] {
-        let fileManager = FileManager.default
-        guard let urls = try? fileManager.contentsOfDirectory(
+    private static func directChildren(of root: URL, skipsHidden: Bool) -> [URL] {
+        let options: FileManager.DirectoryEnumerationOptions = skipsHidden ? [.skipsHiddenFiles] : []
+        return (try? FileManager.default.contentsOfDirectory(
             at: root,
             includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey, .fileSizeKey, .totalFileAllocatedSizeKey],
-            options: []
-        ) else { return [] }
-        switch mode {
-        case .directChildren:
-            return urls
-        case let .matchingSuffixes(suffixes):
-            return urls.filter { url in suffixes.contains { url.lastPathComponent.lowercased().hasSuffix($0) } }
-        }
+            options: options
+        )) ?? []
     }
 
-    private static func makeItem(
+    private static func makeCacheItem(
         url: URL,
         categoryID: String,
+        displayName: String,
         homePath: String,
         measuredBytes: Int64?,
+        isSafeAutoSelect: Bool,
+        badge: String?,
         shouldContinue: @escaping @Sendable () -> Bool,
         traversalBudget: inout Int
     ) -> StorageCleanupItem? {
-        guard isSafePath(url.path, homePath: homePath) else { return nil }
+        let stdPath = url.standardizedFileURL.path
+        guard isSafeUserPath(stdPath, homePath: homePath) else { return nil }
         let values = try? url.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
         guard values?.isSymbolicLink != true else { return nil }
         let isDirectory = values?.isDirectory == true
-        let bytes = measuredBytes ?? size(of: url, isDirectory: isDirectory, shouldContinue: shouldContinue, traversalBudget: &traversalBudget)
+        let bytes = measuredBytes ?? size(
+            of: url,
+            isDirectory: isDirectory,
+            shouldContinue: shouldContinue,
+            traversalBudget: &traversalBudget
+        )
         return StorageCleanupItem(
-            id: url.path,
+            id: stdPath,
             categoryID: categoryID,
-            path: url.path,
-            name: url.lastPathComponent,
+            path: stdPath,
+            name: displayName,
             bytes: bytes,
-            isDirectory: isDirectory
+            isDirectory: isDirectory,
+            tab: .cache,
+            subtitle: abbreviateHomePath(stdPath, homePath: homePath),
+            relatedPaths: [],
+            isSafeAutoSelect: isSafeAutoSelect,
+            badge: badge,
+            bundleID: nil
         )
     }
 
-    /// BSD du 一次接收一批路径，比 Swift 逐文件遍历缓存目录快很多；失败时由
-    /// makeItem 回退到受预算限制的 FileManager 枚举。
     private static func measureSizes(
         of urls: [URL],
         shouldContinue: @escaping @Sendable () -> Bool
@@ -351,8 +1369,6 @@ enum StorageCleanupService {
             }
         }
         _ = group.wait(timeout: .now() + 1.0)
-        // 注意：当个别受系统 TCC 保护的子目录无权访问时 du 退出码可能为 1，
-        // 但其余有效目录的统计已完整写入 stdout，不应整体丢弃。
         guard !box.data.isEmpty, let text = String(data: box.data, encoding: .utf8) else { return [:] }
         var result: [String: Int64] = [:]
         for line in text.split(whereSeparator: \.isNewline) {
@@ -362,7 +1378,7 @@ enum StorageCleanupService {
                 whereSeparator: { $0 == " " || $0 == "\t" }
             )
             guard parts.count == 2, let kilobytes = Int64(parts[0]) else { continue }
-            let path = String(parts[1])
+            let path = URL(fileURLWithPath: String(parts[1])).standardizedFileURL.path
             result[path] = min(max(0, kilobytes), Int64.max / 1024) * 1024
         }
         return result
@@ -403,609 +1419,66 @@ enum StorageCleanupService {
         return total
     }
 
-    private static func safeURL(path: String, homePath: String) -> URL? {
-        guard FileManager.default.fileExists(atPath: path), isSafePath(path, homePath: homePath) else { return nil }
+    private static func safeDirectoryURL(path: String, homePath: String) -> URL? {
+        var isDir: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: path, isDirectory: &isDir),
+              isDir.boolValue,
+              isSafeUserPath(path, homePath: homePath) else { return nil }
         return URL(fileURLWithPath: path, isDirectory: true)
     }
 
-    private static func isSafePath(_ path: String, homePath: String) -> Bool {
+    static func isSafeUserPath(_ path: String, homePath: String) -> Bool {
         let normalizedHome = URL(fileURLWithPath: homePath).standardizedFileURL.path
         let normalized = URL(fileURLWithPath: path).standardizedFileURL.path
         guard normalized.hasPrefix(normalizedHome + "/") else { return false }
         guard !normalized.contains("/../"), !normalized.hasSuffix("/..") else { return false }
+        let resolvedHome = URL(fileURLWithPath: normalizedHome).resolvingSymlinksInPath().standardizedFileURL.path
         let resolved = URL(fileURLWithPath: path).resolvingSymlinksInPath().standardizedFileURL.path
-        return resolved.hasPrefix(normalizedHome + "/")
+        return resolved.hasPrefix(resolvedHome + "/")
+    }
+
+    static func isSafeAppRemovalPath(
+        _ path: String,
+        bundleID: String,
+        homePath: String,
+        excludingBundleID: String,
+        excludingPath: String
+    ) -> Bool {
+        let url = URL(fileURLWithPath: path).standardizedFileURL
+        guard url.pathExtension.lowercased() == "app" else { return false }
+        guard !isProtectedApp(
+            url: url,
+            bundleID: bundleID,
+            excludingBundleID: excludingBundleID,
+            excludingPath: excludingPath
+        ) else { return false }
+        let std = url.path
+        let normalizedHome = URL(fileURLWithPath: homePath).standardizedFileURL.path
+        if std.hasPrefix("/Applications/") && !std.dropFirst("/Applications/".count).contains("/") {
+            return true
+        }
+        if std.hasPrefix(normalizedHome + "/Applications/") {
+            let tail = std.dropFirst((normalizedHome + "/Applications/").count)
+            return !tail.contains("/")
+        }
+        // 允许单元测试在临时目录中安全演练（仅限 /var/folders 或 /tmp 下的 .app）
+        if std.hasPrefix("/var/folders/") || std.hasPrefix("/private/var/folders/") || std.hasPrefix("/tmp/") || std.hasPrefix("/private/tmp/") {
+            return true
+        }
+        return false
     }
 }
 
-// MARK: - Cleanup page
-
-/// 命中穿透标签：点击文字/图标区域时让事件落到所在行卡片，
-/// 不做任何自定义坐标换算，避免依赖 hitTest 的坐标约定。
-@MainActor
-private final class HitThroughTextField: NSTextField {
-    override func hitTest(_ point: NSPoint) -> NSView? {
-        let hit = super.hitTest(point)
-        return hit === self ? nil : hit
+func abbreviateHomePath(_ path: String, homePath: String = NSHomeDirectory()) -> String {
+    let normalizedHome = URL(fileURLWithPath: homePath).standardizedFileURL.path
+    if path == normalizedHome { return "~" }
+    if path.hasPrefix(normalizedHome + "/") {
+        return "~" + path.dropFirst(normalizedHome.count)
     }
+    return path
 }
 
-@MainActor
-private final class HitThroughImageView: NSImageView {
-    override func hitTest(_ point: NSPoint) -> NSView? {
-        let hit = super.hitTest(point)
-        return hit === self ? nil : hit
-    }
-}
-
-@MainActor
-final class StorageCleanupCategoryRow: LiquidGlassCardView {
-    let category: StorageCleanupCategory
-    var onSelectionChanged: ((Bool) -> Void)?
-    var onExpansionChanged: ((Bool) -> Void)?
-
-    private let checkbox = NSButton(checkboxWithTitle: "", target: nil, action: nil)
-    private let disclosureButton = NSButton()
-    private var expanded = false
-    /// 行内是否有任意选中项；用于让点击语义确定化（见 selectionChanged）。
-    private var hasSelection = false
-
-    init(category: StorageCleanupCategory) {
-        self.category = category
-        super.init(frame: .zero)
-        translatesAutoresizingMaskIntoConstraints = false
-        heightAnchor.constraint(equalToConstant: 64).isActive = true
-        checkbox.target = self
-        checkbox.action = #selector(selectionChanged)
-        checkbox.allowsMixedState = true
-        checkbox.setAccessibilityLabel("选择清理\(category.title)")
-        checkbox.translatesAutoresizingMaskIntoConstraints = false
-        addSubview(checkbox)
-
-        disclosureButton.image = NSImage(
-            systemSymbolName: "chevron.right",
-            accessibilityDescription: "展开\(category.title)"
-        )
-        disclosureButton.imagePosition = .imageOnly
-        disclosureButton.bezelStyle = .inline
-        disclosureButton.isBordered = false
-        disclosureButton.contentTintColor = .secondaryLabelColor
-        disclosureButton.target = self
-        disclosureButton.action = #selector(toggleExpansion)
-        disclosureButton.setAccessibilityLabel("展开\(category.title)明细")
-        disclosureButton.translatesAutoresizingMaskIntoConstraints = false
-        addSubview(disclosureButton)
-
-        let image = HitThroughImageView(image: NSImage(systemSymbolName: category.symbol, accessibilityDescription: nil) ?? NSImage())
-        image.contentTintColor = .systemBlue
-        image.translatesAutoresizingMaskIntoConstraints = false
-        addSubview(image)
-
-        let titleLabel = HitThroughTextField(labelWithString: category.title)
-        titleLabel.font = .systemFont(ofSize: 12.5, weight: .semibold)
-        titleLabel.translatesAutoresizingMaskIntoConstraints = false
-        addSubview(titleLabel)
-
-        let detailLabel = HitThroughTextField(labelWithString: "\(formatBytes(category.bytes)) · \(category.items.count) 项")
-        detailLabel.font = .monospacedDigitSystemFont(ofSize: 10, weight: .regular)
-        detailLabel.textColor = .secondaryLabelColor
-        detailLabel.lineBreakMode = .byTruncatingTail
-        detailLabel.translatesAutoresizingMaskIntoConstraints = false
-        addSubview(detailLabel)
-
-        NSLayoutConstraint.activate([
-            checkbox.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 10),
-            checkbox.centerYAnchor.constraint(equalTo: centerYAnchor),
-            checkbox.widthAnchor.constraint(equalToConstant: 22),
-            checkbox.heightAnchor.constraint(equalToConstant: 22),
-            image.leadingAnchor.constraint(equalTo: checkbox.trailingAnchor, constant: 8),
-            image.centerYAnchor.constraint(equalTo: centerYAnchor),
-            image.widthAnchor.constraint(equalToConstant: 22),
-            image.heightAnchor.constraint(equalToConstant: 22),
-            titleLabel.leadingAnchor.constraint(equalTo: image.trailingAnchor, constant: 9),
-            titleLabel.trailingAnchor.constraint(lessThanOrEqualTo: disclosureButton.leadingAnchor, constant: -8),
-            titleLabel.topAnchor.constraint(equalTo: topAnchor, constant: 13),
-            detailLabel.leadingAnchor.constraint(equalTo: titleLabel.leadingAnchor),
-            detailLabel.trailingAnchor.constraint(lessThanOrEqualTo: disclosureButton.leadingAnchor, constant: -8),
-            detailLabel.topAnchor.constraint(equalTo: titleLabel.bottomAnchor, constant: 3),
-            disclosureButton.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -10),
-            disclosureButton.centerYAnchor.constraint(equalTo: centerYAnchor),
-            disclosureButton.widthAnchor.constraint(equalToConstant: 24),
-            disclosureButton.heightAnchor.constraint(equalToConstant: 28)
-        ])
-    }
-
-    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
-
-    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
-
-    func setSelectionState(_ state: NSControl.StateValue) {
-        checkbox.state = state
-        hasSelection = state != .off
-        switch state {
-        case .on:
-            checkbox.setAccessibilityValue("全部选择")
-        case .mixed:
-            checkbox.setAccessibilityValue("部分选择")
-        default:
-            checkbox.setAccessibilityValue("未选择")
-        }
-    }
-
-    func setExpanded(_ isExpanded: Bool) {
-        expanded = isExpanded
-        let symbol = isExpanded ? "chevron.down" : "chevron.right"
-        disclosureButton.image = NSImage(
-            systemSymbolName: symbol,
-            accessibilityDescription: isExpanded ? "收起\(category.title)" : "展开\(category.title)"
-        )
-        disclosureButton.setAccessibilityLabel("\(isExpanded ? "收起" : "展开")\(category.title)明细")
-    }
-
-    /// 三态复选框被点击时系统会让状态在 未选→半选→全选 间循环，导致
-    /// “未展开时点全选没反应”。这里不信任循环结果，按“有选中即全部取消、
-    /// 无选中即全部勾上”的确定语义上报。
-    @objc private func selectionChanged() {
-        let shouldSelectAll = !hasSelection
-        hasSelection = shouldSelectAll
-        onSelectionChanged?(shouldSelectAll)
-    }
-
-    @objc private func toggleExpansion() {
-        onExpansionChanged?(!expanded)
-    }
-
-    /// 点击行的空白区域（标题、图标等）等价于点展开箭头；
-    /// 复选框与箭头是原生控件且位于更深层级，由 AppKit 自然优先命中。
-    override func mouseDown(with event: NSEvent) {
-        onExpansionChanged?(!expanded)
-    }
-
-    private func formatBytes(_ bytes: Int64) -> String {
-        ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
-    }
-}
-
-@MainActor
-final class StorageCleanupItemRowView: NSView {
-    let item: StorageCleanupItem
-    var onSelectionChanged: ((Bool) -> Void)?
-
-    private let checkbox = NSButton(checkboxWithTitle: "", target: nil, action: nil)
-    private var selected: Bool
-
-    init(item: StorageCleanupItem, selected: Bool) {
-        self.item = item
-        self.selected = selected
-        super.init(frame: .zero)
-        let presentation = itemPresentation(for: item)
-        translatesAutoresizingMaskIntoConstraints = false
-        heightAnchor.constraint(equalToConstant: 44).isActive = true
-        wantsLayer = true
-        layer?.cornerRadius = 10
-        applyRowFill()
-        toolTip = item.path
-
-        checkbox.state = selected ? .on : .off
-        checkbox.target = self
-        checkbox.action = #selector(selectionChanged)
-        checkbox.setAccessibilityLabel("选择清理\(presentation.name)")
-        checkbox.translatesAutoresizingMaskIntoConstraints = false
-        addSubview(checkbox)
-
-        let icon = HitThroughImageView(image: presentation.icon)
-        icon.imageScaling = .scaleProportionallyDown
-        icon.translatesAutoresizingMaskIntoConstraints = false
-        addSubview(icon)
-
-        let nameLabel = HitThroughTextField(labelWithString: presentation.name)
-        nameLabel.font = .systemFont(ofSize: 11.5, weight: .medium)
-        nameLabel.lineBreakMode = .byTruncatingTail
-        nameLabel.toolTip = item.path
-        nameLabel.translatesAutoresizingMaskIntoConstraints = false
-        addSubview(nameLabel)
-
-        let pathLabel = HitThroughTextField(labelWithString: item.name)
-        pathLabel.font = .systemFont(ofSize: 9.5)
-        pathLabel.textColor = .secondaryLabelColor
-        pathLabel.lineBreakMode = .byTruncatingMiddle
-        pathLabel.toolTip = item.path
-        pathLabel.translatesAutoresizingMaskIntoConstraints = false
-        addSubview(pathLabel)
-
-        let sizeLabel = HitThroughTextField(labelWithString: formatBytes(item.bytes))
-        sizeLabel.font = .monospacedDigitSystemFont(ofSize: 10, weight: .medium)
-        sizeLabel.textColor = .secondaryLabelColor
-        sizeLabel.alignment = .right
-        sizeLabel.setContentHuggingPriority(.required, for: .horizontal)
-        sizeLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
-        sizeLabel.translatesAutoresizingMaskIntoConstraints = false
-        addSubview(sizeLabel)
-
-        let revealButton = NSButton()
-        revealButton.image = NSImage(systemSymbolName: "magnifyingglass.circle", accessibilityDescription: "在访达中查看")
-        revealButton.imagePosition = .imageOnly
-        revealButton.isBordered = false
-        revealButton.bezelStyle = .inline
-        revealButton.contentTintColor = .tertiaryLabelColor
-        revealButton.toolTip = "在访达中显示：\(item.path)"
-        revealButton.target = self
-        revealButton.action = #selector(revealInFinder)
-        revealButton.translatesAutoresizingMaskIntoConstraints = false
-        addSubview(revealButton)
-
-        NSLayoutConstraint.activate([
-            checkbox.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 24),
-            checkbox.centerYAnchor.constraint(equalTo: centerYAnchor),
-            checkbox.widthAnchor.constraint(equalToConstant: 22),
-            checkbox.heightAnchor.constraint(equalToConstant: 22),
-            icon.leadingAnchor.constraint(equalTo: checkbox.trailingAnchor, constant: 7),
-            icon.centerYAnchor.constraint(equalTo: centerYAnchor),
-            icon.widthAnchor.constraint(equalToConstant: 22),
-            icon.heightAnchor.constraint(equalToConstant: 22),
-            nameLabel.leadingAnchor.constraint(equalTo: icon.trailingAnchor, constant: 8),
-            nameLabel.topAnchor.constraint(equalTo: topAnchor, constant: 7),
-            nameLabel.trailingAnchor.constraint(lessThanOrEqualTo: sizeLabel.leadingAnchor, constant: -8),
-            pathLabel.leadingAnchor.constraint(equalTo: nameLabel.leadingAnchor),
-            pathLabel.topAnchor.constraint(equalTo: nameLabel.bottomAnchor, constant: 1),
-            pathLabel.trailingAnchor.constraint(lessThanOrEqualTo: sizeLabel.leadingAnchor, constant: -8),
-            sizeLabel.trailingAnchor.constraint(equalTo: revealButton.leadingAnchor, constant: -6),
-            sizeLabel.centerYAnchor.constraint(equalTo: centerYAnchor),
-            revealButton.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -10),
-            revealButton.centerYAnchor.constraint(equalTo: centerYAnchor),
-            revealButton.widthAnchor.constraint(equalToConstant: 20),
-            revealButton.heightAnchor.constraint(equalToConstant: 20)
-        ])
-    }
-
-    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
-
-    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
-
-    override func viewDidChangeEffectiveAppearance() {
-        super.viewDidChangeEffectiveAppearance()
-        applyRowFill()
-    }
-
-    private func applyRowFill() {
-        var fill = NSColor.labelColor.withAlphaComponent(0.028).cgColor
-        effectiveAppearance.performAsCurrentDrawingAppearance {
-            fill = NSColor.labelColor.withAlphaComponent(0.028).cgColor
-        }
-        layer?.backgroundColor = fill
-    }
-
-    /// 外部同步选中态时就地更新，不再销毁重建行视图。
-    func setSelected(_ isSelected: Bool) {
-        selected = isSelected
-        checkbox.state = isSelected ? .on : .off
-    }
-
-    @objc private func selectionChanged() {
-        selected = checkbox.state == .on
-        onSelectionChanged?(selected)
-    }
-
-    @objc private func revealInFinder() {
-        let url = URL(fileURLWithPath: item.path)
-        NSWorkspace.shared.activateFileViewerSelecting([url])
-    }
-
-    /// 点击行内任意非复选框区域即切换选中；复选框为原生控件，由 AppKit 优先命中。
-    override func mouseDown(with event: NSEvent) {
-        setSelected(!selected)
-        onSelectionChanged?(selected)
-    }
-
-    private func itemPresentation(for item: StorageCleanupItem) -> (name: String, icon: NSImage) {
-        if item.categoryID == "userCaches",
-           let applicationURL = NSWorkspace.shared.urlForApplication(withBundleIdentifier: item.name) {
-            let bundle = Bundle(url: applicationURL)
-            let name = (bundle?.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String)
-                ?? (bundle?.object(forInfoDictionaryKey: "CFBundleName") as? String)
-                ?? applicationURL.deletingPathExtension().lastPathComponent
-            return (name, NSWorkspace.shared.icon(forFile: applicationURL.path))
-        }
-        let icon = NSImage(
-            systemSymbolName: "folder.fill",
-            accessibilityDescription: nil
-        ) ?? NSImage()
-        return (item.name, icon)
-    }
-}
-
-@MainActor
-final class StorageCleanupDashboardView: NSView {
-    var onScan: (() -> Void)?
-    var onClean: (([StorageCleanupItem]) -> Void)?
-    var onHeightChanged: (() -> Void)?
-
-    private let stack = NSStackView()
-    private let summaryLabel = NSTextField(labelWithString: "—")
-    private let detailLabel = NSTextField(labelWithString: "准备扫描可重建文件")
-    private let scanButton = NSButton()
-    private let cleanButton = NSButton(title: "清理所选", target: nil, action: nil)
-    private let progress = NSProgressIndicator()
-    private let rowsStack = NSStackView()
-    private var categoryRows: [String: StorageCleanupCategoryRow] = [:]
-    private var expandedCategoryIDs = Set<String>()
-    private var selectedItemIDs = Set<String>()
-    private var currentSnapshot: StorageCleanupSnapshot?
-    var snapshot: StorageCleanupSnapshot? { currentSnapshot }
-
-    override init(frame: NSRect) {
-        super.init(frame: frame)
-        translatesAutoresizingMaskIntoConstraints = false
-        setup()
-    }
-
-    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
-
-    override var intrinsicContentSize: NSSize {
-        let categories = currentSnapshot?.categories ?? []
-        let itemCount = categories
-            .filter { expandedCategoryIDs.contains($0.id) }
-            .reduce(0) { $0 + $1.items.count }
-        let visibleRowCount = categories.count + itemCount
-        let rowHeight = CGFloat(categories.count * 64 + itemCount * 44 + max(0, visibleRowCount - 1) * 7)
-        // summary + toolbar + rows + explanatory note + stack spacing/insets
-        return NSSize(width: 376, height: 108 + 30 + rowHeight + 34 + 32)
-    }
-
-    private func setup() {
-        stack.orientation = .vertical
-        stack.alignment = .leading
-        stack.spacing = 8
-        stack.edgeInsets = NSEdgeInsets(top: 4, left: 0, bottom: 8, right: 0)
-        stack.translatesAutoresizingMaskIntoConstraints = false
-        addSubview(stack)
-
-        let summaryCard = LiquidGlassCardView()
-        summaryCard.translatesAutoresizingMaskIntoConstraints = false
-        summaryCard.heightAnchor.constraint(equalToConstant: 108).isActive = true
-        let caption = NSTextField(labelWithString: "可释放空间")
-        caption.font = .systemFont(ofSize: 11, weight: .medium)
-        caption.textColor = .secondaryLabelColor
-        caption.translatesAutoresizingMaskIntoConstraints = false
-        summaryCard.addSubview(caption)
-        summaryLabel.font = .monospacedDigitSystemFont(ofSize: 28, weight: .semibold)
-        summaryLabel.translatesAutoresizingMaskIntoConstraints = false
-        summaryCard.addSubview(summaryLabel)
-        detailLabel.font = .systemFont(ofSize: 10.5)
-        detailLabel.textColor = .secondaryLabelColor
-        detailLabel.lineBreakMode = .byTruncatingTail
-        detailLabel.translatesAutoresizingMaskIntoConstraints = false
-        summaryCard.addSubview(detailLabel)
-        NSLayoutConstraint.activate([
-            caption.leadingAnchor.constraint(equalTo: summaryCard.leadingAnchor, constant: 14),
-            caption.topAnchor.constraint(equalTo: summaryCard.topAnchor, constant: 12),
-            summaryLabel.leadingAnchor.constraint(equalTo: caption.leadingAnchor),
-            summaryLabel.topAnchor.constraint(equalTo: caption.bottomAnchor, constant: 3),
-            detailLabel.leadingAnchor.constraint(equalTo: caption.leadingAnchor),
-            detailLabel.trailingAnchor.constraint(equalTo: summaryCard.trailingAnchor, constant: -14),
-            detailLabel.topAnchor.constraint(equalTo: summaryLabel.bottomAnchor, constant: 3)
-        ])
-        stack.addArrangedSubview(summaryCard)
-        summaryCard.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
-
-        let toolbar = NSView()
-        toolbar.translatesAutoresizingMaskIntoConstraints = false
-        toolbar.heightAnchor.constraint(equalToConstant: 30).isActive = true
-        scanButton.image = NSImage(systemSymbolName: "arrow.clockwise", accessibilityDescription: "重新扫描")
-        scanButton.imagePosition = .imageOnly
-        scanButton.bezelStyle = .inline
-        if #available(macOS 26.0, *) {
-            scanButton.bezelStyle = .glass
-        }
-        scanButton.toolTip = "重新扫描储存空间"
-        scanButton.setAccessibilityLabel("重新扫描储存空间")
-        scanButton.target = self
-        scanButton.action = #selector(scan)
-        scanButton.translatesAutoresizingMaskIntoConstraints = false
-        toolbar.addSubview(scanButton)
-        progress.style = .spinning
-        progress.controlSize = .small
-        progress.isHidden = true
-        progress.translatesAutoresizingMaskIntoConstraints = false
-        toolbar.addSubview(progress)
-        cleanButton.bezelStyle = .rounded
-        if #available(macOS 26.0, *) {
-            cleanButton.bezelStyle = .glass
-        }
-        cleanButton.controlSize = .small
-        cleanButton.isEnabled = false
-        cleanButton.target = self
-        cleanButton.action = #selector(clean)
-        cleanButton.translatesAutoresizingMaskIntoConstraints = false
-        toolbar.addSubview(cleanButton)
-        NSLayoutConstraint.activate([
-            scanButton.leadingAnchor.constraint(equalTo: toolbar.leadingAnchor, constant: 4),
-            scanButton.centerYAnchor.constraint(equalTo: toolbar.centerYAnchor),
-            scanButton.widthAnchor.constraint(equalToConstant: 28),
-            scanButton.heightAnchor.constraint(equalToConstant: 28),
-            progress.leadingAnchor.constraint(equalTo: scanButton.trailingAnchor, constant: 6),
-            progress.centerYAnchor.constraint(equalTo: toolbar.centerYAnchor),
-            cleanButton.trailingAnchor.constraint(equalTo: toolbar.trailingAnchor, constant: -4),
-            cleanButton.centerYAnchor.constraint(equalTo: toolbar.centerYAnchor),
-            cleanButton.heightAnchor.constraint(equalToConstant: 26)
-        ])
-        stack.addArrangedSubview(toolbar)
-        toolbar.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
-
-        rowsStack.orientation = .vertical
-        rowsStack.alignment = .leading
-        rowsStack.spacing = 7
-        rowsStack.translatesAutoresizingMaskIntoConstraints = false
-        stack.addArrangedSubview(rowsStack)
-        rowsStack.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
-
-        let note = NSTextField(wrappingLabelWithString: "仅清理可重建缓存、日志和未完成下载；选中后会先移入废纸篓，不触碰文档、照片或项目源文件。")
-        note.font = .systemFont(ofSize: 10)
-        note.textColor = .secondaryLabelColor
-        note.maximumNumberOfLines = 3
-        note.translatesAutoresizingMaskIntoConstraints = false
-        stack.addArrangedSubview(note)
-        note.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
-
-        NSLayoutConstraint.activate([
-            stack.leadingAnchor.constraint(equalTo: leadingAnchor),
-            stack.trailingAnchor.constraint(equalTo: trailingAnchor),
-            stack.topAnchor.constraint(equalTo: topAnchor),
-            stack.bottomAnchor.constraint(equalTo: bottomAnchor),
-            // 弹窗内容区为 400pt，accountStack 两侧各留 12pt；固定内容宽度
-            // 避免 NSStackView 在 fittingSize 阶段把页面压缩到右侧窄列。
-            widthAnchor.constraint(equalToConstant: 376)
-        ])
-    }
-
-    func setScanning(_ scanning: Bool) {
-        progress.isHidden = !scanning
-        if scanning { progress.startAnimation(nil) } else { progress.stopAnimation(nil) }
-        scanButton.isEnabled = !scanning
-        cleanButton.isEnabled = !scanning && !selectedItemIDs.isEmpty
-        if scanning { detailLabel.stringValue = "正在扫描本机可重建文件…" }
-        invalidateIntrinsicContentSize()
-    }
-
-    func apply(snapshot: StorageCleanupSnapshot, message: String? = nil) {
-        currentSnapshot = snapshot
-        let validItemIDs = Set(snapshot.categories.flatMap(\.items).map(\.id))
-        let validCategoryIDs = Set(snapshot.categories.map(\.id))
-        selectedItemIDs.formIntersection(validItemIDs)
-        expandedCategoryIDs.formIntersection(validCategoryIDs)
-        categoryRows.removeAll()
-        for category in snapshot.categories {
-            let row = StorageCleanupCategoryRow(category: category)
-            row.onSelectionChanged = { [weak self] selected in
-                self?.setCategory(category.id, selected: selected)
-            }
-            row.onExpansionChanged = { [weak self] expanded in
-                self?.setCategory(category.id, expanded: expanded)
-            }
-            categoryRows[category.id] = row
-        }
-        rebuildVisibleRows()
-        summaryLabel.stringValue = formatBytes(snapshot.bytes)
-        detailLabel.stringValue = message ?? "发现 \(snapshot.itemCount) 项 · 扫描于 \(snapshot.scannedAt.formatted(date: .omitted, time: .shortened))"
-        selectionChanged()
-        invalidateIntrinsicContentSize()
-    }
-
-    func showMessage(_ message: String) {
-        detailLabel.stringValue = message
-    }
-
-    private func selectedItems() -> [StorageCleanupItem] {
-        (currentSnapshot?.categories ?? [])
-            .flatMap(\.items)
-            .filter { selectedItemIDs.contains($0.id) }
-    }
-
-    private func setCategory(_ categoryID: String, selected: Bool) {
-        guard let category = currentSnapshot?.categories.first(where: { $0.id == categoryID }) else { return }
-        let itemIDs = Set(category.items.map(\.id))
-        if selected {
-            selectedItemIDs.formUnion(itemIDs)
-        } else {
-            selectedItemIDs.subtract(itemIDs)
-        }
-        updateCategoryState(category)
-        rebuildVisibleRows()
-        selectionChanged()
-    }
-
-    private func setCategory(_ categoryID: String, expanded: Bool) {
-        if expanded {
-            expandedCategoryIDs.insert(categoryID)
-        } else {
-            expandedCategoryIDs.remove(categoryID)
-        }
-        rebuildVisibleRows()
-        invalidateIntrinsicContentSize()
-        DispatchQueue.main.async { [weak self] in self?.onHeightChanged?() }
-    }
-
-    private func setItem(_ item: StorageCleanupItem, selected: Bool) {
-        if selected {
-            selectedItemIDs.insert(item.id)
-        } else {
-            selectedItemIDs.remove(item.id)
-        }
-        if let category = currentSnapshot?.categories.first(where: { $0.id == item.categoryID }) {
-            updateCategoryState(category)
-        }
-        selectionChanged()
-    }
-
-    private var itemRowsByID: [String: StorageCleanupItemRowView] = [:]
-
-    private func rebuildVisibleRows() {
-        rowsStack.arrangedSubviews.forEach {
-            rowsStack.removeArrangedSubview($0)
-            $0.removeFromSuperview()
-        }
-        itemRowsByID.removeAll()
-        for category in currentSnapshot?.categories ?? [] {
-            guard let categoryRow = categoryRows[category.id] else { continue }
-            categoryRow.setExpanded(expandedCategoryIDs.contains(category.id))
-            updateCategoryState(category)
-            rowsStack.addArrangedSubview(categoryRow)
-            categoryRow.widthAnchor.constraint(equalTo: rowsStack.widthAnchor).isActive = true
-            guard expandedCategoryIDs.contains(category.id) else { continue }
-            for item in category.items {
-                let itemID = item.id
-                let itemRow: StorageCleanupItemRowView
-                if let existing = itemRowsByID[itemID] {
-                    itemRow = existing
-                } else {
-                    itemRow = StorageCleanupItemRowView(
-                        item: item,
-                        selected: selectedItemIDs.contains(itemID)
-                    )
-                    itemRow.onSelectionChanged = { [weak self] selected in
-                        self?.setItem(item, selected: selected)
-                    }
-                }
-                itemRowsByID[itemID] = itemRow
-                itemRow.setSelected(selectedItemIDs.contains(itemID))
-                rowsStack.addArrangedSubview(itemRow)
-                itemRow.widthAnchor.constraint(equalTo: rowsStack.widthAnchor).isActive = true
-            }
-        }
-    }
-
-    private func updateCategoryState(_ category: StorageCleanupCategory) {
-        let selectedCount = category.items.reduce(0) {
-            $0 + (selectedItemIDs.contains($1.id) ? 1 : 0)
-        }
-        let state: NSControl.StateValue
-        if selectedCount == 0 {
-            state = .off
-        } else if selectedCount == category.items.count {
-            state = .on
-        } else {
-            state = .mixed
-        }
-        categoryRows[category.id]?.setSelectionState(state)
-    }
-
-    private func selectionChanged() {
-        let items = selectedItems()
-        let bytes = items.reduce(0) { $0 + $1.bytes }
-        cleanButton.title = bytes > 0 ? "清理所选（\(formatBytes(bytes))）" : "清理所选"
-        cleanButton.isEnabled = progress.isHidden && !items.isEmpty
-    }
-
-    @objc private func scan() { onScan?() }
-    @objc private func clean() { onClean?(selectedItems()) }
-
-    private func formatBytes(_ bytes: Int64) -> String {
-        guard bytes > 0 else { return "0 B" }
-        return ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
-    }
-}
-
-private func formatBytes(_ bytes: Int64) -> String {
+func formatStorageBytes(_ bytes: Int64) -> String {
     guard bytes > 0 else { return "0 B" }
     return ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
 }

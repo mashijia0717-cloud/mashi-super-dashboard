@@ -3,13 +3,14 @@ set -euo pipefail
 
 project_root=$(cd "$(dirname "$0")/.." && pwd -P)
 app_name='Super Dashboard'
-version='3.1.0'
+version='3.2.1'
 bundle_name='CPAQuotaBar_CPAQuotaBar.bundle'
 configuration=release
 output_dir="$project_root/dist"
 binary=''
 resource_bundle=''
 helpers_dir=''
+sign_identity="${CODESIGN_IDENTITY:-}"
 skip_build=0
 make_zip=0
 stage=''
@@ -25,7 +26,8 @@ Usage: Scripts/package-app.sh [options]
                             (default: next to the selected binary)
   --helpers-dir DIR         Reuse all four already rebuilt, relocatable helpers
                             (default: compile Helpers/ into temporary staging)
-  --zip                     Also create Super Dashboard-3.1.0.zip
+  --sign-identity ID        Signing identity (default: auto-detect Apple Development cert, else ad-hoc '-')
+  --zip                     Also create Super Dashboard-3.2.1.zip
   -h, --help                Show this help
 
 Requires macOS and an arm64 application binary with an app-aware resource
@@ -53,6 +55,7 @@ while [[ $# -gt 0 ]]; do
         --configuration) need_value "$@"; configuration="$2"; shift 2 ;;
         --resource-bundle) need_value "$@"; resource_bundle="$2"; shift 2 ;;
         --helpers-dir) need_value "$@"; helpers_dir="$2"; shift 2 ;;
+        --sign-identity) need_value "$@"; sign_identity="$2"; shift 2 ;;
         --zip) make_zip=1; shift ;;
         -h|--help) usage; exit 0 ;;
         *) die "Unknown argument: $1 (see --help)" ;;
@@ -172,11 +175,26 @@ cat > "$app/Contents/Info.plist" <<PLIST
     <key>NSHighResolutionCapable</key><true/>
     <key>NSPrincipalClass</key><string>NSApplication</string>
     <key>NSLocalNetworkUsageDescription</key><string>读取同一网络中已配对 Apple 设备的电量和连接状态。</string>
+    <key>NSDesktopFolderUsageDescription</key><string>需要访问桌面文件夹以扫描大文件并清理空间。</string>
+    <key>NSDocumentsFolderUsageDescription</key><string>需要访问文稿文件夹以扫描大文件并清理空间。</string>
+    <key>NSDownloadsFolderUsageDescription</key><string>需要访问下载文件夹以扫描大文件并清理空间。</string>
+    <key>NSAppleEventsUsageDescription</key><string>需要通过访达执行清空废纸篓操作。</string>
 </dict>
 </plist>
 PLIST
 /usr/bin/plutil -lint "$app/Contents/Info.plist"
 /usr/bin/xattr -cr "$app"
+
+if [[ -z "$sign_identity" ]]; then
+    detected_dev_cert=$(/usr/bin/security find-identity -v -p codesigning 2>/dev/null \
+        | /usr/bin/awk -F'"' '/"Apple Development: / { print $2; exit }')
+    if [[ -n "$detected_dev_cert" ]]; then
+        sign_identity="$detected_dev_cert"
+    else
+        sign_identity='-'
+    fi
+fi
+printf 'Signing bundle with identity: %s\n' "$sign_identity"
 
 signed_count=0
 while IFS= read -r -d '' nested; do
@@ -192,16 +210,16 @@ while IFS= read -r -d '' nested; do
             esac
         done < <(/usr/bin/otool -l "$nested" | /usr/bin/awk '/cmd LC_RPATH/ { getline; getline; sub(/^[ \t]*path /, ""); sub(/ \(offset [0-9]+\)$/, ""); print }')
         if [[ "$nested" != "$macos/CPAQuotaBar" ]]; then
-            /usr/bin/codesign --force --sign - --timestamp=none "$nested"
+            /usr/bin/codesign --force --sign "$sign_identity" --timestamp=none "$nested"
             /usr/bin/codesign --verify --strict "$nested"
         fi
         signed_count=$((signed_count + 1))
     fi
 done < <(/usr/bin/find "$app/Contents" -type f -print0)
 if [[ -f "$resources/$bundle_name/Contents/Info.plist" || -f "$resources/$bundle_name/Info.plist" ]]; then
-    /usr/bin/codesign --force --sign - --timestamp=none "$resources/$bundle_name"
+    /usr/bin/codesign --force --sign "$sign_identity" --timestamp=none "$resources/$bundle_name"
 fi
-/usr/bin/codesign --force --sign - --timestamp=none "$app"
+/usr/bin/codesign --force --sign "$sign_identity" --timestamp=none "$app"
 /usr/bin/codesign --verify --deep --strict --verbose=2 "$app"
 
 if [[ "$make_zip" == 1 ]]; then

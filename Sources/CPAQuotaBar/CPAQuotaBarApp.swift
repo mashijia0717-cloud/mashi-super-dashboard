@@ -34,17 +34,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             app.run()
             return
         }
-        if CommandLine.arguments.contains("--magpie-import-connection") {
-            do {
-                let data = FileHandle.standardInput.readDataToEndOfFile()
-                try JSONDecoder().decode(MagpieServerConnection.self, from: data).save()
-                print("服务器连接已保存到系统钥匙串。")
-            } catch {
-                fputs("无法保存服务器连接：\(error.localizedDescription)\n", stderr)
-                exit(1)
-            }
-            return
-        }
         let app = NSApplication.shared
         let delegate = AppDelegate(menuExtraManager: isOfflineCapture ? nil : .shared)
         app.delegate = delegate
@@ -76,11 +65,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if !Self.isOfflineCapture {
             menuController?.start()
         }
-        if CommandLine.arguments.contains("--magpie-routing") || CommandLine.arguments.contains("--magpie-usage") {
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { [weak self] in
-                self?.menuController?.showMagpiePage(CommandLine.arguments.contains("--magpie-usage") ? .usage : .routing)
-            }
-        } else if CommandLine.arguments.contains("--settings") {
+        if CommandLine.arguments.contains("--settings") {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { [weak self] in
                 self?.menuController?.showSettingsWindow()
             }
@@ -98,8 +83,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     self?.menuController?.showToolboxPage()
                 } else if CommandLine.arguments.contains("--menu-bar") {
                     self?.menuController?.showRunningAppsPage(.menuBar)
+                } else if CommandLine.arguments.contains("--processes") {
+                    self?.menuController?.showRunningAppsPage(.processes)
                 } else if CommandLine.arguments.contains("--running-apps") || CommandLine.arguments.contains("--ports") {
                     self?.menuController?.showRunningAppsPage(CommandLine.arguments.contains("--ports") ? .ports : .apps)
+                } else if CommandLine.arguments.contains("--cleanup-apps") {
+                    self?.menuController?.showCleanupPage(.apps)
+                } else if CommandLine.arguments.contains("--cleanup-big-files") {
+                    self?.menuController?.showCleanupPage(.bigFiles)
+                } else if CommandLine.arguments.contains("--cleanup-ai") {
+                    self?.menuController?.showCleanupPage(.ai)
                 } else if CommandLine.arguments.contains("--disk-cleanup") {
                     self?.menuController?.showDiskCleanupPage()
                 }

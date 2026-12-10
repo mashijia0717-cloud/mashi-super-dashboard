@@ -6,20 +6,44 @@ final class RunningAppsToolbarView: NSView, NSSearchFieldDelegate {
     var onSubmodeChange: ((RunningPageSubmode) -> Void)?
     var onSearchChange: ((String) -> Void)?
     var onRefreshPorts: (() -> Void)?
+    var onProcessSortChange: ((ProcessSortOrder) -> Void)?
+    var onProcessFilterChange: ((ProcessKindFilter) -> Void)?
+    var onRefreshProcesses: (() -> Void)?
 
-    private let submodeSegment = NSSegmentedControl(labels: RunningPageSubmode.allCases.map(\.title), trackingMode: .selectOne, target: nil, action: nil)
+    private let submodeSegment = AppleSegmentedControl(
+        labels: RunningPageSubmode.allCases.map(\.title),
+        style: .compact
+    )
     private let summaryLabel = NSTextField(labelWithString: "")
     private let popup = NSPopUpButton()
-    private let refreshPortsButton = NSButton()
-    private let searchField = NSSearchField()
-    private lazy var searchBottom = searchField.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -2)
-    private lazy var segmentBottom = submodeSegment.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -2)
+    private let processSortSegment = AppleSegmentedControl(
+        labels: ProcessSortOrder.allCases.map(\.title),
+        style: .compact
+    )
+    private let refreshActionButton = NSButton()
+    private let searchBar = AppleSearchBar()
+    private let processKindSegment = AppleSegmentedControl(
+        labels: ProcessKindFilter.allCases.map(\.title),
+        style: .compact
+    )
+    private var currentSubmode: RunningPageSubmode
 
-    init(mode: RunningAppsSortMode, submode: RunningPageSubmode = .apps, query: String = "") {
+    private lazy var searchBottom = searchBar.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -2)
+    private lazy var segmentBottom = submodeSegment.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -2)
+    private lazy var searchTrailingFull = searchBar.trailingAnchor.constraint(equalTo: trailingAnchor)
+    private lazy var searchTrailingWithFilter = searchBar.trailingAnchor.constraint(equalTo: processKindSegment.leadingAnchor, constant: -6)
+
+    init(
+        mode: RunningAppsSortMode,
+        submode: RunningPageSubmode = .apps,
+        query: String = "",
+        processSort: ProcessSortOrder = .cpu,
+        processFilter: ProcessKindFilter = .all
+    ) {
+        self.currentSubmode = submode
         super.init(frame: .zero)
+
         submodeSegment.selectedSegment = RunningPageSubmode.allCases.firstIndex(of: submode) ?? 0
-        submodeSegment.controlSize = .small
-        submodeSegment.segmentStyle = .rounded
         submodeSegment.setAccessibilityLabel("运行页面内容")
         submodeSegment.target = self
         submodeSegment.action = #selector(submodeChanged)
@@ -28,56 +52,82 @@ final class RunningAppsToolbarView: NSView, NSSearchFieldDelegate {
         summaryLabel.font = .monospacedDigitSystemFont(ofSize: 10.5, weight: .medium)
         summaryLabel.textColor = .secondaryLabelColor
         summaryLabel.lineBreakMode = .byTruncatingTail
+        summaryLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         summaryLabel.translatesAutoresizingMaskIntoConstraints = false
 
         popup.addItems(withTitles: RunningAppsSortMode.allCases.map(\.title))
         popup.selectItem(at: RunningAppsSortMode.allCases.firstIndex(of: mode) ?? 0)
         popup.controlSize = .small
+        popup.isBordered = false
+        popup.font = .systemFont(ofSize: 11, weight: .medium)
         popup.target = self
         popup.action = #selector(changed)
         popup.translatesAutoresizingMaskIntoConstraints = false
 
-        refreshPortsButton.image = NSImage(systemSymbolName: "arrow.clockwise", accessibilityDescription: "刷新端口")
-        refreshPortsButton.imagePosition = .imageOnly
-        refreshPortsButton.controlSize = .small
-        refreshPortsButton.bezelStyle = .inline
-        refreshPortsButton.isBordered = false
-        refreshPortsButton.contentTintColor = .secondaryLabelColor
-        refreshPortsButton.toolTip = "重新扫描本机监听端口"
-        refreshPortsButton.target = self
-        refreshPortsButton.action = #selector(refreshPortsTapped)
-        refreshPortsButton.translatesAutoresizingMaskIntoConstraints = false
+        processSortSegment.selectedSegment = ProcessSortOrder.allCases.firstIndex(of: processSort) ?? 0
+        processSortSegment.setAccessibilityLabel("进程排序方式")
+        processSortSegment.target = self
+        processSortSegment.action = #selector(processSortChanged)
+        processSortSegment.translatesAutoresizingMaskIntoConstraints = false
 
-        searchField.controlSize = .small
-        searchField.font = .systemFont(ofSize: 11.5)
-        searchField.stringValue = query
-        searchField.sendsWholeSearchString = false
-        searchField.sendsSearchStringImmediately = true
-        searchField.delegate = self
-        searchField.translatesAutoresizingMaskIntoConstraints = false
+        refreshActionButton.image = NSImage(systemSymbolName: "arrow.clockwise", accessibilityDescription: "刷新")
+        refreshActionButton.imagePosition = .imageOnly
+        refreshActionButton.controlSize = .small
+        refreshActionButton.bezelStyle = .inline
+        refreshActionButton.isBordered = false
+        refreshActionButton.contentTintColor = .secondaryLabelColor
+        refreshActionButton.target = self
+        refreshActionButton.action = #selector(refreshTapped)
+        refreshActionButton.translatesAutoresizingMaskIntoConstraints = false
+
+        searchBar.field.stringValue = query
+        searchBar.field.delegate = self
+
+        processKindSegment.selectedSegment = ProcessKindFilter.allCases.firstIndex(of: processFilter) ?? 0
+        processKindSegment.setAccessibilityLabel("进程类型筛选")
+        processKindSegment.target = self
+        processKindSegment.action = #selector(processFilterChanged)
+        processKindSegment.translatesAutoresizingMaskIntoConstraints = false
 
         addSubview(submodeSegment)
         addSubview(summaryLabel)
         addSubview(popup)
-        addSubview(refreshPortsButton)
-        addSubview(searchField)
+        addSubview(processSortSegment)
+        addSubview(refreshActionButton)
+        addSubview(searchBar)
+        addSubview(processKindSegment)
+
         NSLayoutConstraint.activate([
-            submodeSegment.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 2),
+            submodeSegment.leadingAnchor.constraint(equalTo: leadingAnchor),
             submodeSegment.topAnchor.constraint(equalTo: topAnchor, constant: 2),
-            submodeSegment.widthAnchor.constraint(equalToConstant: 152),
+            submodeSegment.widthAnchor.constraint(equalToConstant: 196),
+            submodeSegment.heightAnchor.constraint(equalToConstant: 26),
+
             summaryLabel.leadingAnchor.constraint(equalTo: submodeSegment.trailingAnchor, constant: 8),
             summaryLabel.centerYAnchor.constraint(equalTo: submodeSegment.centerYAnchor),
-            summaryLabel.trailingAnchor.constraint(lessThanOrEqualTo: popup.leadingAnchor, constant: -6),
-            popup.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -2),
+            summaryLabel.trailingAnchor.constraint(lessThanOrEqualTo: popup.leadingAnchor, constant: -4),
+
+            popup.trailingAnchor.constraint(equalTo: trailingAnchor),
             popup.centerYAnchor.constraint(equalTo: submodeSegment.centerYAnchor),
-            popup.widthAnchor.constraint(equalToConstant: 90),
-            refreshPortsButton.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -4),
-            refreshPortsButton.centerYAnchor.constraint(equalTo: submodeSegment.centerYAnchor),
-            refreshPortsButton.widthAnchor.constraint(equalToConstant: 24),
-            refreshPortsButton.heightAnchor.constraint(equalToConstant: 24),
-            searchField.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 2),
-            searchField.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -2),
-            searchField.topAnchor.constraint(equalTo: submodeSegment.bottomAnchor, constant: 6)
+            popup.widthAnchor.constraint(equalToConstant: 66),
+
+            refreshActionButton.trailingAnchor.constraint(equalTo: trailingAnchor),
+            refreshActionButton.centerYAnchor.constraint(equalTo: submodeSegment.centerYAnchor),
+            refreshActionButton.widthAnchor.constraint(equalToConstant: 24),
+            refreshActionButton.heightAnchor.constraint(equalToConstant: 24),
+
+            processSortSegment.trailingAnchor.constraint(equalTo: refreshActionButton.leadingAnchor, constant: -6),
+            processSortSegment.centerYAnchor.constraint(equalTo: submodeSegment.centerYAnchor),
+            processSortSegment.widthAnchor.constraint(equalToConstant: 96),
+            processSortSegment.heightAnchor.constraint(equalToConstant: 26),
+
+            searchBar.leadingAnchor.constraint(equalTo: leadingAnchor),
+            searchBar.topAnchor.constraint(equalTo: submodeSegment.bottomAnchor, constant: 8),
+
+            processKindSegment.trailingAnchor.constraint(equalTo: trailingAnchor),
+            processKindSegment.centerYAnchor.constraint(equalTo: searchBar.centerYAnchor),
+            processKindSegment.widthAnchor.constraint(equalToConstant: 126),
+            processKindSegment.heightAnchor.constraint(equalToConstant: 26)
         ])
         applySubmode(submode)
     }
@@ -86,7 +136,14 @@ final class RunningAppsToolbarView: NSView, NSSearchFieldDelegate {
 
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 
-    func updateSummary(_ text: String, submode: RunningPageSubmode, mode: RunningAppsSortMode) {
+    func updateSummary(
+        _ text: String,
+        submode: RunningPageSubmode,
+        mode: RunningAppsSortMode,
+        processSort: ProcessSortOrder = .cpu,
+        processFilter: ProcessKindFilter = .all
+    ) {
+        currentSubmode = submode
         summaryLabel.stringValue = text
         let targetSegment = RunningPageSubmode.allCases.firstIndex(of: submode) ?? 0
         if submodeSegment.selectedSegment != targetSegment {
@@ -96,26 +153,58 @@ final class RunningAppsToolbarView: NSView, NSSearchFieldDelegate {
         if popup.indexOfSelectedItem != targetSort {
             popup.selectItem(at: targetSort)
         }
+        let targetProcSort = ProcessSortOrder.allCases.firstIndex(of: processSort) ?? 0
+        if processSortSegment.selectedSegment != targetProcSort {
+            processSortSegment.selectedSegment = targetProcSort
+        }
+        let targetProcFilter = ProcessKindFilter.allCases.firstIndex(of: processFilter) ?? 0
+        if processKindSegment.selectedSegment != targetProcFilter {
+            processKindSegment.selectedSegment = targetProcFilter
+        }
         applySubmode(submode)
     }
 
     private func applySubmode(_ submode: RunningPageSubmode) {
+        currentSubmode = submode
         popup.isHidden = submode != .apps
-        refreshPortsButton.isHidden = submode != .ports
-        summaryLabel.isHidden = submode == .menuBar
-        searchField.isHidden = submode == .menuBar
-        if searchField.isHidden {
+        processSortSegment.isHidden = submode != .processes
+        refreshActionButton.isHidden = !(submode == .ports || submode == .processes)
+        summaryLabel.isHidden = submode == .menuBar || submode == .processes
+        searchBar.isHidden = submode == .menuBar
+        processKindSegment.isHidden = submode != .processes
+
+        if searchBar.isHidden {
             searchBottom.isActive = false
             segmentBottom.isActive = true
         } else {
             segmentBottom.isActive = false
             searchBottom.isActive = true
         }
-        searchField.placeholderString = submode == .apps ? "搜索应用名称或 Bundle ID…" : "搜索端口号（如 3000）、进程名或 PID…"
+
+        if submode == .processes {
+            searchTrailingFull.isActive = false
+            searchTrailingWithFilter.isActive = true
+            refreshActionButton.toolTip = "刷新进程快照"
+        } else {
+            searchTrailingWithFilter.isActive = false
+            searchTrailingFull.isActive = true
+            refreshActionButton.toolTip = "重新扫描本机监听端口"
+        }
+
+        switch submode {
+        case .apps:
+            searchBar.field.placeholderString = "搜索应用名称或 Bundle ID"
+        case .processes:
+            searchBar.field.placeholderString = "搜索进程名、PID 或路径"
+        case .ports:
+            searchBar.field.placeholderString = "搜索端口号、进程名或 PID"
+        case .menuBar:
+            break
+        }
     }
 
     func controlTextDidChange(_ obj: Notification) {
-        onSearchChange?(searchField.stringValue)
+        onSearchChange?(searchBar.field.stringValue)
     }
 
     @objc private func submodeChanged() {
@@ -125,8 +214,22 @@ final class RunningAppsToolbarView: NSView, NSSearchFieldDelegate {
         onSubmodeChange?(next)
     }
 
-    @objc private func refreshPortsTapped() {
-        onRefreshPorts?()
+    @objc private func refreshTapped() {
+        if currentSubmode == .processes {
+            onRefreshProcesses?()
+        } else {
+            onRefreshPorts?()
+        }
+    }
+
+    @objc private func processSortChanged() {
+        let idx = min(max(0, processSortSegment.selectedSegment), ProcessSortOrder.allCases.count - 1)
+        onProcessSortChange?(ProcessSortOrder.allCases[idx])
+    }
+
+    @objc private func processFilterChanged() {
+        let idx = min(max(0, processKindSegment.selectedSegment), ProcessKindFilter.allCases.count - 1)
+        onProcessFilterChange?(ProcessKindFilter.allCases[idx])
     }
 
     @objc private func changed() {
@@ -138,17 +241,21 @@ final class RunningAppsToolbarView: NSView, NSSearchFieldDelegate {
     }
 }
 
-class RunningAppRowView: LiquidGlassCardView {
+// MARK: - Running App Row (Inset Grouped Row, No Individual Box Border)
+
+@MainActor
+class RunningAppRowView: NSView {
     private(set) var app: RunningApp
     var onKill: (() -> Void)?
     var onGracefulQuit: (() -> Void)?
 
-    private static var iconCache: [String: NSImage] = [:]
     private let iconView = NSImageView()
     private let nameLabel = NSTextField(labelWithString: "")
     private let detailLabel = NSTextField(labelWithString: "")
+    private let memLabel = NSTextField(labelWithString: "")
     private let finderButton = NSButton()
     private let killButton = NSButton()
+    private var isHovered = false
     private var hoverTrackingArea: NSTrackingArea?
 
     init(app: RunningApp, frame: NSRect = .zero) {
@@ -162,11 +269,17 @@ class RunningAppRowView: LiquidGlassCardView {
     }
 
     private func setupViews() {
+        translatesAutoresizingMaskIntoConstraints = false
+        heightAnchor.constraint(equalToConstant: 48).isActive = true
+        wantsLayer = true
+        layer?.cornerRadius = 8
+        layer?.cornerCurve = .continuous
+
         iconView.imageScaling = .scaleProportionallyUpOrDown
         iconView.translatesAutoresizingMaskIntoConstraints = false
         addSubview(iconView)
 
-        nameLabel.font = .systemFont(ofSize: 13)
+        nameLabel.font = .systemFont(ofSize: 12.5, weight: .medium)
         nameLabel.textColor = .labelColor
         nameLabel.lineBreakMode = .byTruncatingTail
         nameLabel.isEditable = false
@@ -176,17 +289,19 @@ class RunningAppRowView: LiquidGlassCardView {
         nameLabel.translatesAutoresizingMaskIntoConstraints = false
         addSubview(nameLabel)
 
-        detailLabel.stringValue = [
-            formatMemory(app.residentMemoryBytes),
-            app.cpuUsage.map { String(format: "CPU %.1f%%", $0 * 100) } ?? "CPU 采样中",
-            app.energyLevel,
-            formatDuration(app.runningDuration)
-        ].joined(separator: " · ")
-        detailLabel.font = .monospacedDigitSystemFont(ofSize: 9.5, weight: .regular)
+        detailLabel.font = .monospacedDigitSystemFont(ofSize: 10, weight: .regular)
         detailLabel.textColor = .secondaryLabelColor
         detailLabel.lineBreakMode = .byTruncatingTail
         detailLabel.translatesAutoresizingMaskIntoConstraints = false
         addSubview(detailLabel)
+
+        memLabel.font = .monospacedDigitSystemFont(ofSize: 11.5, weight: .medium)
+        memLabel.textColor = .labelColor
+        memLabel.alignment = .right
+        memLabel.setContentHuggingPriority(.required, for: .horizontal)
+        memLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
+        memLabel.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(memLabel)
 
         finderButton.image = NSImage(systemSymbolName: "folder", accessibilityDescription: "在访达中显示")
         finderButton.imagePosition = .imageOnly
@@ -199,13 +314,14 @@ class RunningAppRowView: LiquidGlassCardView {
         finderButton.translatesAutoresizingMaskIntoConstraints = false
         addSubview(finderButton)
 
+        killButton.image = NSImage(systemSymbolName: "xmark.circle.fill", accessibilityDescription: "退出")
         killButton.imagePosition = .imageOnly
-        killButton.contentTintColor = .systemRed
+        killButton.contentTintColor = .secondaryLabelColor
         killButton.bezelStyle = .inline
         killButton.isBordered = false
         killButton.target = self
         killButton.action = #selector(killAction)
-        killButton.alphaValue = 0.18
+        killButton.alphaValue = 0.0
         killButton.translatesAutoresizingMaskIntoConstraints = false
         addSubview(killButton)
 
@@ -215,68 +331,61 @@ class RunningAppRowView: LiquidGlassCardView {
             iconView.widthAnchor.constraint(equalToConstant: 24),
             iconView.heightAnchor.constraint(equalToConstant: 24),
 
-            nameLabel.leadingAnchor.constraint(equalTo: iconView.trailingAnchor, constant: 12),
+            nameLabel.leadingAnchor.constraint(equalTo: iconView.trailingAnchor, constant: 10),
             nameLabel.topAnchor.constraint(equalTo: topAnchor, constant: 8),
-            nameLabel.trailingAnchor.constraint(lessThanOrEqualTo: finderButton.leadingAnchor, constant: -6),
+            nameLabel.trailingAnchor.constraint(lessThanOrEqualTo: memLabel.leadingAnchor, constant: -8),
+
             detailLabel.leadingAnchor.constraint(equalTo: nameLabel.leadingAnchor),
-            detailLabel.trailingAnchor.constraint(lessThanOrEqualTo: finderButton.leadingAnchor, constant: -6),
+            detailLabel.trailingAnchor.constraint(lessThanOrEqualTo: memLabel.leadingAnchor, constant: -8),
             detailLabel.topAnchor.constraint(equalTo: nameLabel.bottomAnchor, constant: 2),
 
-            finderButton.trailingAnchor.constraint(equalTo: killButton.leadingAnchor, constant: -2),
-            finderButton.centerYAnchor.constraint(equalTo: centerYAnchor),
-            finderButton.widthAnchor.constraint(equalToConstant: 26),
-            finderButton.heightAnchor.constraint(equalToConstant: 28),
+            memLabel.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -12),
+            memLabel.centerYAnchor.constraint(equalTo: centerYAnchor),
 
-            killButton.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -8),
+            killButton.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -10),
             killButton.centerYAnchor.constraint(equalTo: centerYAnchor),
-            killButton.widthAnchor.constraint(equalToConstant: 32),
-            killButton.heightAnchor.constraint(equalToConstant: 32)
+            killButton.widthAnchor.constraint(equalToConstant: 22),
+            killButton.heightAnchor.constraint(equalToConstant: 22),
+
+            finderButton.trailingAnchor.constraint(equalTo: killButton.leadingAnchor, constant: -4),
+            finderButton.centerYAnchor.constraint(equalTo: centerYAnchor),
+            finderButton.widthAnchor.constraint(equalToConstant: 22),
+            finderButton.heightAnchor.constraint(equalToConstant: 22)
         ])
         update(app: app)
     }
 
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        applyHoverFill()
+    }
+
+    private func applyHoverFill() {
+        layer?.backgroundColor = isHovered ? AppleDesign.rowHoverFill(in: self) : NSColor.clear.cgColor
+    }
+
     func update(app: RunningApp) {
         self.app = app
-        iconView.image = Self.cachedIcon(for: app)
+        iconView.image = BoundedIconCache.shared.icon(
+            forBundleID: app.bundleIdentifier,
+            fallbackPath: app.executableURL?.path,
+            size: 24
+        )
         nameLabel.stringValue = app.localizedName
+        memLabel.stringValue = formatMemory(app.residentMemoryBytes)
         detailLabel.stringValue = [
-            formatMemory(app.residentMemoryBytes),
             app.cpuUsage.map { String(format: "CPU %.1f%%", $0 * 100) } ?? "CPU 采样中",
             app.energyLevel,
             formatDuration(app.runningDuration)
         ].joined(separator: " · ")
         finderButton.toolTip = "在访达中显示 \(app.localizedName)"
-        killButton.image = NSImage(systemSymbolName: "xmark.circle.fill", accessibilityDescription: "退出或强制退出 \(app.localizedName)")
-        killButton.toolTip = "点击强制退出（右键可普通退出或定位访达）"
+        killButton.toolTip = "强制退出（右键可普通退出或访达定位）"
         killButton.setAccessibilityLabel("退出 \(app.localizedName)")
         toolTip = "\(app.localizedName) (PID \(app.identity.processIdentifier))\(app.bundleIdentifier.map { " · \($0)" } ?? "")"
     }
 
-    private static func cachedIcon(for app: RunningApp) -> NSImage? {
-        let cacheKey = app.bundleIdentifier ?? app.executableURL?.path ?? app.localizedName
-        if let cached = iconCache[cacheKey] { return cached }
-        let resolved: NSImage?
-        if let bundleId = app.bundleIdentifier, let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleId) {
-            resolved = NSWorkspace.shared.icon(forFile: url.path)
-        } else if let execUrl = app.executableURL {
-            resolved = NSWorkspace.shared.icon(forFile: execUrl.path)
-        } else {
-            resolved = NSImage(systemSymbolName: "app.fill", accessibilityDescription: nil)
-        }
-        if let resolved {
-            if iconCache.count > 200 { iconCache.removeAll(keepingCapacity: true) }
-            iconCache[cacheKey] = resolved
-        }
-        return resolved
-    }
-
-    @objc private func killAction() {
-        onKill?()
-    }
-
-    @objc private func gracefulQuitAction() {
-        onGracefulQuit?()
-    }
+    @objc private func killAction() { onKill?() }
+    @objc private func gracefulQuitAction() { onGracefulQuit?() }
 
     @objc private func revealInFinder() {
         if let bundleID = app.bundleIdentifier,
@@ -315,14 +424,21 @@ class RunningAppRowView: LiquidGlassCardView {
 
     override func mouseEntered(with event: NSEvent) {
         super.mouseEntered(with: event)
-        finderButton.animator().alphaValue = 0.85
-        killButton.animator().alphaValue = 1
+        isHovered = true
+        applyHoverFill()
+        memLabel.alphaValue = 0.0
+        finderButton.alphaValue = 0.85
+        killButton.contentTintColor = AppleDesign.softRed
+        killButton.alphaValue = 0.92
     }
 
     override func mouseExited(with event: NSEvent) {
         super.mouseExited(with: event)
-        finderButton.animator().alphaValue = 0.0
-        killButton.animator().alphaValue = 0.18
+        isHovered = false
+        applyHoverFill()
+        memLabel.alphaValue = 1.0
+        finderButton.alphaValue = 0.0
+        killButton.alphaValue = 0.0
     }
 
     private func formatMemory(_ bytes: UInt64) -> String {
@@ -331,14 +447,223 @@ class RunningAppRowView: LiquidGlassCardView {
 
     private func formatDuration(_ seconds: TimeInterval) -> String {
         let minutes = Int(seconds / 60)
-        if minutes < 60 { return "运行 \(minutes) 分钟" }
-        if minutes < 24 * 60 { return "运行 \(minutes / 60) 小时" }
-        return "运行 \(minutes / (24 * 60)) 天"
+        if minutes < 60 { return "\(minutes) 分钟" }
+        if minutes < 24 * 60 { return "\(minutes / 60) 小时" }
+        return "\(minutes / (24 * 60)) 天"
     }
 }
 
+// MARK: - Full System Process Row (Inset Grouped Row)
+
 @MainActor
-final class ListeningPortRowView: LiquidGlassCardView {
+final class SystemProcessRowView: NSView {
+    private(set) var entry: SystemProcessEntry
+    var onQuit: ((SystemProcessEntry) -> Void)?
+    var onForceQuit: ((SystemProcessEntry) -> Void)?
+
+    private let iconView = NSImageView()
+    private let nameLabel = NSTextField(labelWithString: "")
+    private let kindBadge = NSTextField(labelWithString: "")
+    private let pidLabel = NSTextField(labelWithString: "")
+    private let cpuLabel = NSTextField(labelWithString: "")
+    private let memLabel = NSTextField(labelWithString: "")
+    private let quitButton = NSButton()
+    private var isHovered = false
+    private var hoverArea: NSTrackingArea?
+
+    init(entry: SystemProcessEntry) {
+        self.entry = entry
+        super.init(frame: .zero)
+        setup()
+        update(entry: entry)
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    private func setup() {
+        translatesAutoresizingMaskIntoConstraints = false
+        heightAnchor.constraint(equalToConstant: 46).isActive = true
+        wantsLayer = true
+        layer?.cornerRadius = 8
+        layer?.cornerCurve = .continuous
+
+        iconView.imageScaling = .scaleProportionallyUpOrDown
+        iconView.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(iconView)
+
+        nameLabel.font = .systemFont(ofSize: 12.5, weight: .medium)
+        nameLabel.textColor = .labelColor
+        nameLabel.lineBreakMode = .byTruncatingTail
+        nameLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        nameLabel.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(nameLabel)
+
+        kindBadge.font = .systemFont(ofSize: 9, weight: .medium)
+        kindBadge.alignment = .center
+        kindBadge.wantsLayer = true
+        kindBadge.layer?.cornerRadius = 4
+        kindBadge.setContentHuggingPriority(.required, for: .horizontal)
+        kindBadge.setContentCompressionResistancePriority(.required, for: .horizontal)
+        kindBadge.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(kindBadge)
+
+        pidLabel.font = .monospacedDigitSystemFont(ofSize: 9.5, weight: .regular)
+        pidLabel.textColor = .tertiaryLabelColor
+        pidLabel.lineBreakMode = .byTruncatingTail
+        pidLabel.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(pidLabel)
+
+        cpuLabel.font = .monospacedDigitSystemFont(ofSize: 11.5, weight: .semibold)
+        cpuLabel.alignment = .right
+        cpuLabel.setContentHuggingPriority(.required, for: .horizontal)
+        cpuLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
+        cpuLabel.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(cpuLabel)
+
+        memLabel.font = .monospacedDigitSystemFont(ofSize: 9.5, weight: .regular)
+        memLabel.textColor = .secondaryLabelColor
+        memLabel.alignment = .right
+        memLabel.setContentHuggingPriority(.required, for: .horizontal)
+        memLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
+        memLabel.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(memLabel)
+
+        quitButton.image = NSImage(systemSymbolName: "xmark.circle.fill", accessibilityDescription: "结束进程")
+        quitButton.imagePosition = .imageOnly
+        quitButton.bezelStyle = .inline
+        quitButton.isBordered = false
+        quitButton.contentTintColor = AppleDesign.softRed
+        quitButton.alphaValue = 0.0
+        quitButton.target = self
+        quitButton.action = #selector(quitTapped)
+        quitButton.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(quitButton)
+
+        NSLayoutConstraint.activate([
+            iconView.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 12),
+            iconView.centerYAnchor.constraint(equalTo: centerYAnchor),
+            iconView.widthAnchor.constraint(equalToConstant: 20),
+            iconView.heightAnchor.constraint(equalToConstant: 20),
+
+            nameLabel.leadingAnchor.constraint(equalTo: iconView.trailingAnchor, constant: 10),
+            nameLabel.topAnchor.constraint(equalTo: topAnchor, constant: 7),
+            nameLabel.trailingAnchor.constraint(lessThanOrEqualTo: kindBadge.leadingAnchor, constant: -5),
+
+            kindBadge.leadingAnchor.constraint(equalTo: nameLabel.trailingAnchor, constant: 5),
+            kindBadge.centerYAnchor.constraint(equalTo: nameLabel.centerYAnchor),
+            kindBadge.trailingAnchor.constraint(lessThanOrEqualTo: cpuLabel.leadingAnchor, constant: -8),
+
+            pidLabel.leadingAnchor.constraint(equalTo: nameLabel.leadingAnchor),
+            pidLabel.topAnchor.constraint(equalTo: nameLabel.bottomAnchor, constant: 2),
+            pidLabel.trailingAnchor.constraint(lessThanOrEqualTo: memLabel.leadingAnchor, constant: -8),
+
+            cpuLabel.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -12),
+            cpuLabel.topAnchor.constraint(equalTo: topAnchor, constant: 7),
+            cpuLabel.widthAnchor.constraint(greaterThanOrEqualToConstant: 48),
+
+            memLabel.trailingAnchor.constraint(equalTo: cpuLabel.trailingAnchor),
+            memLabel.topAnchor.constraint(equalTo: cpuLabel.bottomAnchor, constant: 1),
+
+            quitButton.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -10),
+            quitButton.centerYAnchor.constraint(equalTo: centerYAnchor),
+            quitButton.widthAnchor.constraint(equalToConstant: 24),
+            quitButton.heightAnchor.constraint(equalToConstant: 24)
+        ])
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        applyHoverFill()
+        styleBadge()
+    }
+
+    private func applyHoverFill() {
+        layer?.backgroundColor = isHovered ? AppleDesign.rowHoverFill(in: self) : NSColor.clear.cgColor
+    }
+
+    private func styleBadge() {
+        if entry.isGUIApp {
+            kindBadge.stringValue = " 应用 "
+            kindBadge.textColor = AppleDesign.softBlue
+            kindBadge.layer?.backgroundColor = AppleDesign.softBlue.withAlphaComponent(0.12).cgColor
+        } else {
+            kindBadge.stringValue = " 后台 "
+            kindBadge.textColor = .secondaryLabelColor
+            kindBadge.layer?.backgroundColor = AppleDesign.subtleTileFill(in: self)
+        }
+    }
+
+    func update(entry: SystemProcessEntry) {
+        self.entry = entry
+        iconView.image = BoundedIconCache.shared.icon(forProcess: entry, size: 20)
+        nameLabel.stringValue = entry.name
+        styleBadge()
+        pidLabel.stringValue = "PID \(entry.pid)"
+        cpuLabel.stringValue = String(format: "%.1f%%", entry.cpuPercent)
+        cpuLabel.textColor = entry.cpuPercent >= 50 ? AppleDesign.softAmber : .labelColor
+        memLabel.stringValue = ByteCountFormatter.string(fromByteCount: entry.memoryBytes, countStyle: .memory)
+        quitButton.toolTip = "点击结束 \(entry.name)（右键可强制结束或访达定位）"
+        quitButton.setAccessibilityLabel("结束进程 \(entry.name)")
+        toolTip = "\(entry.name) · PID \(entry.pid)\n\(entry.executablePath)"
+    }
+
+    override func menu(for event: NSEvent) -> NSMenu? {
+        let menu = NSMenu()
+        let quitItem = NSMenuItem(title: "结束进程“\(entry.name)”", action: #selector(quitTapped), keyEquivalent: "")
+        quitItem.target = self
+        menu.addItem(quitItem)
+        let forceItem = NSMenuItem(title: "强制结束“\(entry.name)”…", action: #selector(forceQuitTapped), keyEquivalent: "")
+        forceItem.target = self
+        menu.addItem(forceItem)
+        if FileManager.default.fileExists(atPath: entry.executablePath) {
+            menu.addItem(.separator())
+            let revealItem = NSMenuItem(title: "在访达中显示", action: #selector(revealInFinder), keyEquivalent: "")
+            revealItem.target = self
+            menu.addItem(revealItem)
+        }
+        return menu
+    }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let hoverArea { removeTrackingArea(hoverArea) }
+        let area = NSTrackingArea(rect: bounds, options: [.activeAlways, .mouseEnteredAndExited], owner: self)
+        addTrackingArea(area)
+        hoverArea = area
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        super.mouseEntered(with: event)
+        isHovered = true
+        applyHoverFill()
+        cpuLabel.alphaValue = 0.0
+        memLabel.alphaValue = 0.0
+        quitButton.alphaValue = 0.92
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        super.mouseExited(with: event)
+        isHovered = false
+        applyHoverFill()
+        cpuLabel.alphaValue = 1.0
+        memLabel.alphaValue = 1.0
+        quitButton.alphaValue = 0.0
+    }
+
+    @objc private func quitTapped() { onQuit?(entry) }
+    @objc private func forceQuitTapped() { onForceQuit?(entry) }
+
+    @objc private func revealInFinder() {
+        let targetPath = BoundedIconCache.enclosingAppBundlePath(for: entry.executablePath) ?? entry.executablePath
+        guard FileManager.default.fileExists(atPath: targetPath) else { return }
+        NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: targetPath)])
+    }
+}
+
+// MARK: - Listening Port Row (Inset Grouped Row)
+
+@MainActor
+final class ListeningPortRowView: NSView {
     private(set) var item: ListeningPortItem
     var onTerminatePID: ((ListeningPortItem) -> Void)?
     var onCopied: ((String) -> Void)?
@@ -349,6 +674,7 @@ final class ListeningPortRowView: LiquidGlassCardView {
     private let copyButton = NSButton()
     private let openButton = NSButton()
     private let stopButton = NSButton()
+    private var isHovered = false
     private var hoverArea: NSTrackingArea?
 
     init(item: ListeningPortItem) {
@@ -361,16 +687,22 @@ final class ListeningPortRowView: LiquidGlassCardView {
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 
     private func setup() {
-        badgeLabel.font = .monospacedDigitSystemFont(ofSize: 12, weight: .bold)
-        badgeLabel.textColor = .systemBlue
+        translatesAutoresizingMaskIntoConstraints = false
+        heightAnchor.constraint(equalToConstant: 46).isActive = true
+        wantsLayer = true
+        layer?.cornerRadius = 8
+        layer?.cornerCurve = .continuous
+
+        badgeLabel.font = .monospacedDigitSystemFont(ofSize: 11.5, weight: .semibold)
+        badgeLabel.textColor = .labelColor
         badgeLabel.alignment = .center
         badgeLabel.wantsLayer = true
         badgeLabel.layer?.cornerRadius = 6
-        badgeLabel.layer?.backgroundColor = NSColor.systemBlue.withAlphaComponent(0.12).cgColor
         badgeLabel.translatesAutoresizingMaskIntoConstraints = false
         addSubview(badgeLabel)
 
         titleLabel.font = .systemFont(ofSize: 12.5, weight: .medium)
+        titleLabel.textColor = .labelColor
         titleLabel.lineBreakMode = .byTruncatingTail
         titleLabel.translatesAutoresizingMaskIntoConstraints = false
         addSubview(titleLabel)
@@ -390,44 +722,55 @@ final class ListeningPortRowView: LiquidGlassCardView {
             btn.imagePosition = .imageOnly
             btn.bezelStyle = .inline
             btn.isBordered = false
-            btn.contentTintColor = btn === stopButton ? .systemRed : .secondaryLabelColor
+            btn.contentTintColor = btn === stopButton ? AppleDesign.softRed : .secondaryLabelColor
             btn.toolTip = tip
             btn.target = self
             btn.action = act
-            btn.alphaValue = btn === stopButton ? 0.22 : 0.0
+            btn.alphaValue = 0.0
             btn.translatesAutoresizingMaskIntoConstraints = false
             addSubview(btn)
         }
 
         NSLayoutConstraint.activate([
-            badgeLabel.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 10),
+            badgeLabel.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 12),
             badgeLabel.centerYAnchor.constraint(equalTo: centerYAnchor),
-            badgeLabel.widthAnchor.constraint(greaterThanOrEqualToConstant: 56),
-            badgeLabel.heightAnchor.constraint(equalToConstant: 24),
+            badgeLabel.widthAnchor.constraint(greaterThanOrEqualToConstant: 54),
+            badgeLabel.heightAnchor.constraint(equalToConstant: 23),
 
             titleLabel.leadingAnchor.constraint(equalTo: badgeLabel.trailingAnchor, constant: 10),
-            titleLabel.topAnchor.constraint(equalTo: topAnchor, constant: 8),
+            titleLabel.topAnchor.constraint(equalTo: topAnchor, constant: 7),
             titleLabel.trailingAnchor.constraint(lessThanOrEqualTo: copyButton.leadingAnchor, constant: -6),
 
             detailLabel.leadingAnchor.constraint(equalTo: titleLabel.leadingAnchor),
             detailLabel.topAnchor.constraint(equalTo: titleLabel.bottomAnchor, constant: 2),
             detailLabel.trailingAnchor.constraint(lessThanOrEqualTo: copyButton.leadingAnchor, constant: -6),
 
-            copyButton.trailingAnchor.constraint(equalTo: openButton.leadingAnchor, constant: -2),
+            copyButton.trailingAnchor.constraint(equalTo: openButton.leadingAnchor, constant: -3),
             copyButton.centerYAnchor.constraint(equalTo: centerYAnchor),
-            copyButton.widthAnchor.constraint(equalToConstant: 24),
-            copyButton.heightAnchor.constraint(equalToConstant: 24),
+            copyButton.widthAnchor.constraint(equalToConstant: 22),
+            copyButton.heightAnchor.constraint(equalToConstant: 22),
 
-            openButton.trailingAnchor.constraint(equalTo: stopButton.leadingAnchor, constant: -2),
+            openButton.trailingAnchor.constraint(equalTo: stopButton.leadingAnchor, constant: -3),
             openButton.centerYAnchor.constraint(equalTo: centerYAnchor),
-            openButton.widthAnchor.constraint(equalToConstant: 24),
-            openButton.heightAnchor.constraint(equalToConstant: 24),
+            openButton.widthAnchor.constraint(equalToConstant: 22),
+            openButton.heightAnchor.constraint(equalToConstant: 22),
 
-            stopButton.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -8),
+            stopButton.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -10),
             stopButton.centerYAnchor.constraint(equalTo: centerYAnchor),
-            stopButton.widthAnchor.constraint(equalToConstant: 28),
-            stopButton.heightAnchor.constraint(equalToConstant: 28)
+            stopButton.widthAnchor.constraint(equalToConstant: 22),
+            stopButton.heightAnchor.constraint(equalToConstant: 22)
         ])
+        applyAppearance()
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        applyAppearance()
+    }
+
+    private func applyAppearance() {
+        layer?.backgroundColor = isHovered ? AppleDesign.rowHoverFill(in: self) : NSColor.clear.cgColor
+        badgeLabel.layer?.backgroundColor = AppleDesign.subtleTileFill(in: self)
     }
 
     func update(item: ListeningPortItem) {
@@ -448,16 +791,20 @@ final class ListeningPortRowView: LiquidGlassCardView {
 
     override func mouseEntered(with event: NSEvent) {
         super.mouseEntered(with: event)
-        copyButton.animator().alphaValue = 0.85
-        openButton.animator().alphaValue = 0.85
-        stopButton.animator().alphaValue = 1.0
+        isHovered = true
+        applyAppearance()
+        copyButton.alphaValue = 0.85
+        openButton.alphaValue = 0.85
+        stopButton.alphaValue = 0.92
     }
 
     override func mouseExited(with event: NSEvent) {
         super.mouseExited(with: event)
-        copyButton.animator().alphaValue = 0.0
-        openButton.animator().alphaValue = 0.0
-        stopButton.animator().alphaValue = 0.22
+        isHovered = false
+        applyAppearance()
+        copyButton.alphaValue = 0.0
+        openButton.alphaValue = 0.0
+        stopButton.alphaValue = 0.0
     }
 
     @objc private func copyAddress() {
@@ -472,7 +819,5 @@ final class ListeningPortRowView: LiquidGlassCardView {
         NSWorkspace.shared.open(url)
     }
 
-    @objc private func stopProcess() {
-        onTerminatePID?(item)
-    }
+    @objc private func stopProcess() { onTerminatePID?(item) }
 }

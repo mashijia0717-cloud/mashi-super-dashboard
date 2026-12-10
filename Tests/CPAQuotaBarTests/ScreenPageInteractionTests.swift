@@ -493,23 +493,29 @@ struct ScreenPageInteractionTests {
         #expect(builtin.minValue > 1)
     }
 
-    @Test func automaticBrightnessExcludesManualExternalWritesAndAllowsTurningItOff() async throws {
+    @Test func manualExternalSliderDisablesAutoBrightnessAndAppliesHardwareValue() async throws {
         let page = ScreenPage { $0.builtin = true; $0.auto = true }
         defer { page.window.close() }
         try await page.ready()
         let automatic = try #require(page.visible.compactMap { $0 as? NSSwitch }.first)
         let external = try page.slider("AOC亮度")
-        #expect(!external.isEnabled)
+        // 开启外屏自动亮度时滑块仍可拖动，并在松手后自动关闭自动亮度并下发 DDC
+        #expect(automatic.state == .on)
+        #expect(external.isEnabled)
         #expect((try page.slider("内置屏亮度")).isEnabled)
-        automatic.state = .off
-        try page.press(automatic)
-        try await page.wait { external.isEnabled && page.log.contains(["auto", "false"]) }
+        external.integerValue = 68
+        try page.press(external)
+        try await page.wait { page.label("68%") && automatic.state == .off && external.isEnabled }
+        #expect(page.log.contains(["auto", "false"]))
+        #expect(page.log.contains(["DDCControl", "set", "0x10", "68"]))
+        #expect(page.label("已关闭外屏自动亮度"))
+        // 重新开启自动亮度后，若 DDC 不可读，滑块禁用但自动亮度开关仍允许关闭
         automatic.state = .on
         try page.press(automatic)
-        try await page.wait { automatic.isEnabled && !external.isEnabled && page.log.contains(["auto", "true"]) }
+        try await page.wait { automatic.isEnabled && automatic.state == .on && page.log.contains(["auto", "true"]) }
         page.device.update { $0.ddcReadable = false }
         page.view.refreshAll()
-        try await page.wait { page.label("不可读") && automatic.isEnabled }
+        try await page.wait { page.label("不可读") && !external.isEnabled && automatic.isEnabled }
         automatic.state = .off
         try page.press(automatic)
         try await page.wait { !page.device.snapshot.auto && !automatic.isEnabled }

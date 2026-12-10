@@ -44,12 +44,12 @@ final class MenuExtraManagerView: NSView, NSTableViewDataSource, NSTableViewDele
     private let system = MenuExtraList(place: .system, title: "系统菜单栏")
     private let dashboard = MenuExtraList(place: .dashboard, title: "仪表盘")
     private let status = NSTextField(wrappingLabelWithString: "")
-    private let access = NSButton(title: "授权…", target: nil, action: nil)
-    private let refresh = NSButton(title: "刷新", target: nil, action: nil)
-    private let open = NSButton(title: "打开原项目", target: nil, action: nil)
-    private let up = NSButton(title: "上移", target: nil, action: nil)
-    private let down = NSButton(title: "下移", target: nil, action: nil)
-    private let transfer = NSButton(title: "移到仪表盘", target: nil, action: nil)
+    private let access = MinimalPillButton(title: "授权…", style: .mini)
+    private let refresh = MinimalPillButton(title: "刷新", style: .mini)
+    private let open = MinimalPillButton(title: "打开原项目", style: .mini)
+    private let up = MinimalPillButton(title: "上移", style: .mini)
+    private let down = MinimalPillButton(title: "下移", style: .mini)
+    private let transfer = MinimalPillButton(title: "移到仪表盘", style: .mini)
     private var isPresented = false
     private var restoringSelection = false
     var onHeightChanged: (() -> Void)?
@@ -384,7 +384,7 @@ private final class MenuExtraCell: NSTableCellView {
     private let icon = NSImageView()
     private let nameLabel = NSTextField(labelWithString: "")
     private let state = NSTextField(labelWithString: "")
-    private let openButton = NSButton(title: "打开", target: nil, action: nil)
+    private let openButton = MinimalPillButton(title: "打开", style: .mini)
     var onOpen: (() -> Void)?
 
     override init(frame: NSRect) {
