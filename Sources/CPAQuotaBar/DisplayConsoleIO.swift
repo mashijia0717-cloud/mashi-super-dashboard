@@ -126,7 +126,7 @@ struct DisplayConsoleIO: Sendable {
         }
         guard readBrightness else { return result }
         if result.aoc?.isReady == true {
-            let reply = command("DDCControl", ["get", "0x10"], timeout: 3)
+            let reply = command("DDCControl", ["get", "0x10"], timeout: 5)
             if reply.succeeded, let value = reply.json?["current"] as? Int, (0...100).contains(value) {
                 result.externalBrightness = value
             }
@@ -148,7 +148,7 @@ struct DisplayConsoleIO: Sendable {
                 return abs(actual - Double(value)) <= 2
             }
             guard target.isAOC, (0...100).contains(value), !autoEnabled() else { return false }
-            let reply = command("DDCControl", ["set", "0x10", String(value)], timeout: 3)
+            let reply = command("DDCControl", ["set", "0x10", String(value)], timeout: 5)
             return reply.succeeded && reply.json?["verified"] as? Bool == true
         }
     }

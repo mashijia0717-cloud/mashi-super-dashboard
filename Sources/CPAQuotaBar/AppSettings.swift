@@ -18,8 +18,6 @@ final class AppSettingsViewController: NSViewController {
     private var cleanupPageSwitch: NSSwitch!
     private var displaysPageSwitch: NSSwitch!
     private var toolboxPageSwitch: NSSwitch!
-    private var modelPageSwitch: NSSwitch!
-    private var usagePageSwitch: NSSwitch!
     private var pageOrderPopup: NSPopUpButton!
     private var generalPane: NSView!
     private var aboutPane: NSView!
@@ -28,10 +26,12 @@ final class AppSettingsViewController: NSViewController {
     private var tabControl: NSSegmentedControl!
     private let pageValidationLabel = NSTextField(wrappingLabelWithString: "至少保留一个页面。")
     private let notificationStatusLabel = NSTextField(wrappingLabelWithString: "")
+    private let fdaStatusLabel = NSTextField(wrappingLabelWithString: "")
     private var presentationID = UUID()
     private let defaults: UserDefaults
     private let loginStatus: () -> SMAppService.Status
     private let applyLogin: (Bool) throws -> Void
+    private let fdaStatusProvider: () -> FullDiskAccessStatus
     private var generalScroll: NSScrollView!
 
     private let pageOrderOptions: [(title: String, value: String)] = [
@@ -48,10 +48,12 @@ final class AppSettingsViewController: NSViewController {
          applyLogin: @escaping (Bool) throws -> Void = { enabled in
              if enabled { try SMAppService.mainApp.register() }
              else { try SMAppService.mainApp.unregister() }
-         }) {
+         },
+         fdaStatusProvider: @escaping () -> FullDiskAccessStatus = { FullDiskAccessManager.checkStatus() }) {
         self.defaults = defaults
         self.loginStatus = loginStatus
         self.applyLogin = applyLogin
+        self.fdaStatusProvider = fdaStatusProvider
         super.init(nibName: nil, bundle: nil)
     }
 
@@ -60,6 +62,7 @@ final class AppSettingsViewController: NSViewController {
     func prepareForPresentation() {
         loadViewIfNeeded()
         reloadSettingsFromDefaults()
+        refreshFullDiskAccessStatus()
         presentationID = UUID()
         let id = presentationID
         notificationStatusLabel.stringValue = "正在读取系统通知权限…"
@@ -68,6 +71,17 @@ final class AppSettingsViewController: NSViewController {
                 guard let self, self.presentationID == id else { return }
                 self.notificationStatusLabel.stringValue = message
             }
+        }
+    }
+
+    func refreshFullDiskAccessStatus() {
+        let status = fdaStatusProvider()
+        if status.isGranted {
+            fdaStatusLabel.stringValue = "当前状态：已授权 — 清理中心可一次读取桌面、文稿、下载与废纸篓，无需再逐个确认。"
+            fdaStatusLabel.textColor = .secondaryLabelColor
+        } else {
+            fdaStatusLabel.stringValue = "当前状态：未授权 — 点击上方「一键授权全部目录」开启总开关后，切回窗口即自动更新。"
+            fdaStatusLabel.textColor = AppleDesign.softAmber
         }
     }
 
@@ -181,8 +195,6 @@ final class AppSettingsViewController: NSViewController {
               let cleanupPageSwitch,
               let displaysPageSwitch,
               let toolboxPageSwitch,
-              let modelPageSwitch,
-              let usagePageSwitch,
               let pageOrderPopup else { return }
 
         launchAtLoginSwitch.state = (loginStatus() == .enabled || loginStatus() == .requiresApproval) ? .on : .off
@@ -203,8 +215,6 @@ final class AppSettingsViewController: NSViewController {
         runningPageSwitch.state = pageVisible("dashboardPageVisible2") ? .on : .off
         powerPageSwitch.state = pageVisible("dashboardPageVisible3") ? .on : .off
         cleanupPageSwitch.state = pageVisible("dashboardPageVisible4") ? .on : .off
-        modelPageSwitch.state = pageVisible("dashboardPageVisible5") ? .on : .off
-        usagePageSwitch.state = pageVisible("dashboardPageVisible6") ? .on : .off
         toolboxPageSwitch.state = pageVisible("dashboardPageVisible7") ? .on : .off
         displaysPageSwitch.state = pageVisible("dashboardPageVisible8") ? .on : .off
 
@@ -277,12 +287,34 @@ final class AppSettingsViewController: NSViewController {
             options: MenuBarRefreshInterval.allCases.map { ($0.title, $0.rawValue) },
             selected: MenuBarRefreshInterval.load(from: defaults).rawValue
         )
+        let authorizeFDAButton = makeInlineActionButton(
+            title: "一键授权全部目录",
+            action: #selector(openFullDiskAccessSettings)
+        )
+        let revealAppButton = makeInlineActionButton(
+            title: "定位应用",
+            action: #selector(revealAppInFinder)
+        )
+        refreshFullDiskAccessStatus()
         return tabContent(sections: [
             settingsSection(title: "启动与屏幕", rows: [
                 SettingsRowView(title: "开机启动", subtitle: "登录 Mac 时自动打开应用，保存后生效", control: launchAtLoginSwitch),
                 SettingsRowView(title: "屏幕常亮", subtitle: "阻止显示器自动休眠（也可在工具页设倒计时）", control: keepAwakeSwitch),
                 SettingsRowView(title: "左上角熄屏", subtitle: "指针停在屏幕左上角时触发硬件熄屏", control: hotCornerSwitch),
                 SettingsRowView(title: "后台刷新间隔", subtitle: "控制菜单栏采样频率；熄屏时自动暂停轮询", control: refreshIntervalPopup)
+            ]),
+            settingsSection(title: "磁盘与清理权限", rows: [
+                SettingsRowView(
+                    title: "完全磁盘访问权限",
+                    subtitle: "开启 1 个总开关即可一次授权桌面、文稿、下载与废纸篓，无需多次弹窗",
+                    control: authorizeFDAButton
+                ),
+                SettingsRowView(
+                    title: "在访达中定位应用",
+                    subtitle: "显示 Super Dashboard.app，方便直接拖入或勾选到系统权限列表",
+                    control: revealAppButton
+                ),
+                paddedNote(fdaStatusLabel)
             ]),
             settingsSection(title: "电池提醒", rows: [
                 SettingsRowView(title: "提醒通知", subtitle: "低电量或电池/CPU 高温时后台提醒；需要系统通知权限", control: notificationsSwitch),
@@ -320,8 +352,6 @@ final class AppSettingsViewController: NSViewController {
         cleanupPageSwitch = makeSwitch(on: pageVisible("dashboardPageVisible4"))
         displaysPageSwitch = makeSwitch(on: pageVisible("dashboardPageVisible8"))
         toolboxPageSwitch = makeSwitch(on: pageVisible("dashboardPageVisible7"))
-        modelPageSwitch = makeSwitch(on: pageVisible("dashboardPageVisible5"))
-        usagePageSwitch = makeSwitch(on: pageVisible("dashboardPageVisible6"))
         pageOrderPopup = makePopup(
             options: pageOrderOptions.map { ($0.title, $0.value) },
             selected: defaults.string(forKey: "dashboardPageOrder") ?? "default"
@@ -332,13 +362,11 @@ final class AppSettingsViewController: NSViewController {
             settingsSection(title: "菜单栏数字", rows: menuBarRows),
             settingsSection(title: "显示页面", rows: [
                 SettingsRowView(title: "状态", control: statusPageSwitch),
-                SettingsRowView(title: "运行", control: runningPageSwitch),
+                SettingsRowView(title: "运行", subtitle: "运行应用、全量进程监控、端口守卫与菜单栏管理", control: runningPageSwitch),
                 SettingsRowView(title: "电源", subtitle: "供电流向、附近 Apple 设备与无线外设电量", control: powerPageSwitch),
-                SettingsRowView(title: "清理", subtitle: "四维物理内存透视释放与安全缓存清理", control: cleanupPageSwitch),
+                SettingsRowView(title: "清理", subtitle: "内存透视与缓存、应用卸载、大文件及 AI 数据清理", control: cleanupPageSwitch),
                 SettingsRowView(title: "屏幕", subtitle: "屏幕亮度、显示布局与熄屏恢复", control: displaysPageSwitch),
                 SettingsRowView(title: "工具", subtitle: "音频切换与音质守卫、常亮与桌面效率、网络速览", control: toolboxPageSwitch),
-                SettingsRowView(title: "路由", control: modelPageSwitch),
-                SettingsRowView(title: "用量", control: usagePageSwitch),
                 SettingsRowView(title: "页面顺序", control: pageOrderPopup),
                 paddedNote(pageValidationLabel)
             ])
@@ -516,13 +544,31 @@ final class AppSettingsViewController: NSViewController {
         return button
     }
 
+    private func makeInlineActionButton(title: String, action: Selector) -> NSButton {
+        let button = NSButton(title: title, target: self, action: action)
+        button.bezelStyle = .rounded
+        button.controlSize = .small
+        button.translatesAutoresizingMaskIntoConstraints = false
+        button.setContentHuggingPriority(.required, for: .horizontal)
+        button.setContentCompressionResistancePriority(.required, for: .horizontal)
+        return button
+    }
+
+    @objc private func openFullDiskAccessSettings() {
+        FullDiskAccessManager.openSystemSettings()
+    }
+
+    @objc private func revealAppInFinder() {
+        FullDiskAccessManager.revealAppInFinder()
+    }
+
     private func pageVisible(_ key: String) -> Bool {
         defaults.object(forKey: key) as? Bool ?? true
     }
 
     @objc private func updatePageValidation() {
-        guard let statusPageSwitch, let runningPageSwitch, let powerPageSwitch, let cleanupPageSwitch, let displaysPageSwitch, let toolboxPageSwitch, let modelPageSwitch, let usagePageSwitch else { return }
-        saveButton?.isEnabled = [statusPageSwitch, runningPageSwitch, powerPageSwitch, cleanupPageSwitch, displaysPageSwitch, toolboxPageSwitch, modelPageSwitch, usagePageSwitch].contains { $0.state == .on }
+        guard let statusPageSwitch, let runningPageSwitch, let powerPageSwitch, let cleanupPageSwitch, let displaysPageSwitch, let toolboxPageSwitch else { return }
+        saveButton?.isEnabled = [statusPageSwitch, runningPageSwitch, powerPageSwitch, cleanupPageSwitch, displaysPageSwitch, toolboxPageSwitch].contains { $0.state == .on }
         let valid = saveButton?.isEnabled == true
         saveButton?.toolTip = valid ? "保存全部修改" : "至少保留一个页面"
         pageValidationLabel.stringValue = valid ? "至少保留一个页面。" : "至少保留一个页面，才能保存设置。"
@@ -543,7 +589,7 @@ final class AppSettingsViewController: NSViewController {
     }
 
     func commitSettings() throws {
-        guard [statusPageSwitch, runningPageSwitch, powerPageSwitch, cleanupPageSwitch, displaysPageSwitch, toolboxPageSwitch, modelPageSwitch, usagePageSwitch].contains(where: { $0?.state == .on }) else {
+        guard [statusPageSwitch, runningPageSwitch, powerPageSwitch, cleanupPageSwitch, displaysPageSwitch, toolboxPageSwitch].contains(where: { $0?.state == .on }) else {
             throw NSError(domain: "DashboardSettings", code: 1, userInfo: [NSLocalizedDescriptionKey: "至少保留一个页面。"])
         }
         let requested = launchAtLoginSwitch.state == .on
@@ -575,13 +621,13 @@ final class AppSettingsViewController: NSViewController {
             statusPageSwitch.state == .on,
             runningPageSwitch.state == .on,
             powerPageSwitch.state == .on,
-            cleanupPageSwitch.state == .on,
-            modelPageSwitch.state == .on,
-            usagePageSwitch.state == .on
+            cleanupPageSwitch.state == .on
         ]
         for (index, visible) in visiblePages.enumerated() {
             defaults.set(visible, forKey: "dashboardPageVisible\(index + 1)")
         }
+        defaults.removeObject(forKey: "dashboardPageVisible5")
+        defaults.removeObject(forKey: "dashboardPageVisible6")
         defaults.set(toolboxPageSwitch.state == .on, forKey: "dashboardPageVisible7")
         defaults.set(displaysPageSwitch.state == .on, forKey: "dashboardPageVisible8")
         if let order = pageOrderPopup.selectedItem?.representedObject as? String {
@@ -700,6 +746,10 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
             .draw(in: NSRect(x: 0, y: 0, width: image.width / 2, height: image.height / 2))
         NSGraphicsContext.restoreGraphicsState()
         return rep.representation(using: .png, properties: [:])
+    }
+
+    func windowDidBecomeKey(_ notification: Notification) {
+        (window?.contentViewController as? AppSettingsViewController)?.refreshFullDiskAccessStatus()
     }
 
     func windowWillClose(_ notification: Notification) {}

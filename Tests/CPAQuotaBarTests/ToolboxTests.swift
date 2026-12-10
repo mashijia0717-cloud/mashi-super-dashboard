@@ -125,14 +125,15 @@ struct ToolboxUnifiedLayoutTests {
         }
 
         let view = PowerFlowDashboardView(snapshot: .placeholder)
-        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 372, height: 800), styleMask: [.borderless], backing: .buffered, defer: false)
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 376, height: 800), styleMask: [.borderless], backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false
         window.contentView = view
         defer { window.close() }
 
         view.layoutSubtreeIfNeeded()
         let baseHeight = view.fittingSize.height
-        #expect(abs(baseHeight - 556) < 1)
+        // 399 fixed + (20 header + 4 gap + 8 inset + 3 * 28 rows + 2 * 0.5 hairlines = 117) = 516
+        #expect(abs(baseHeight - 516) < 1)
 
         let withPeripherals = PowerFlowSnapshot(
             batteryLevel: 0.85,
@@ -158,7 +159,8 @@ struct ToolboxUnifiedLayoutTests {
         )
         view.update(withPeripherals)
         view.layoutSubtreeIfNeeded()
-        #expect(abs(view.fittingSize.height - (baseHeight + 66)) < 1)
+        // +2 rows * 28 + 2 * 0.5 hairlines = +57
+        #expect(abs(view.fittingSize.height - (baseHeight + 57)) < 1)
     }
 
     @Test func mouseBatteryCardRoutesToUnifiedPowerPage() {

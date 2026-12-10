@@ -1,6 +1,25 @@
 import AppKit
 
 @MainActor
+private final class AppleBrightnessSlider: NSSlider {
+    private(set) var isTrackingPointer = false
+    var onPointerTrackingFinished: ((AppleBrightnessSlider) -> Void)?
+
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+    override func mouseDown(with event: NSEvent) {
+        guard isEnabled else {
+            super.mouseDown(with: event)
+            return
+        }
+        isTrackingPointer = true
+        super.mouseDown(with: event)
+        isTrackingPointer = false
+        onPointerTrackingFinished?(self)
+    }
+}
+
+@MainActor
 final class DisplayConsoleDashboardView: NSView {
     var onHeightChanged: (() -> Void)?
     var isPresented = false
@@ -9,24 +28,27 @@ final class DisplayConsoleDashboardView: NSView {
     private let stack = FullWidthStackView()
     private let topology = NSTextField(wrappingLabelWithString: "正在读取屏幕…")
     private let feedback = NSTextField(wrappingLabelWithString: "")
-    private let layouts = NSSegmentedControl(labels: ScreenPageLayout.allCases.map(\.title), trackingMode: .selectOne, target: nil, action: nil)
+    private let layouts = AppleSegmentedControl(labels: ScreenPageLayout.allCases.map(\.title), style: .compact)
     private let trialRow = NSStackView()
     private let countdown = NSTextField(labelWithString: "")
-    private let keep = NSButton(title: "保留", target: nil, action: nil)
-    private let revert = NSButton(title: "还原", target: nil, action: nil)
+    private let keep = MinimalPillButton(title: "保留", style: .primary)
+    private let revert = MinimalPillButton(title: "还原", style: .subtle)
     private let brightnessCard = LiquidGlassCardView()
     private let externalRow = NSStackView()
+    private let externalDivider = AppleHairlineSeparatorView()
     private let builtinRow = NSStackView()
+    private let autoDivider = AppleHairlineSeparatorView()
     private let autoRow = NSStackView()
-    private let externalSlider = NSSlider(value: 50, minValue: 0, maxValue: 100, target: nil, action: nil)
-    private let builtinSlider = NSSlider(value: 50, minValue: 2, maxValue: 100, target: nil, action: nil)
+    private let externalSlider = AppleBrightnessSlider(value: 50, minValue: 0, maxValue: 100, target: nil, action: nil)
+    private let builtinSlider = AppleBrightnessSlider(value: 50, minValue: 2, maxValue: 100, target: nil, action: nil)
     private let externalValue = NSTextField(labelWithString: "")
     private let builtinValue = NSTextField(labelWithString: "")
     private let automatic = NSSwitch()
+    private let autoLabel = NSTextField(labelWithString: "外屏自动亮度")
     private let powerCard = LiquidGlassCardView()
-    private let powerButton = NSButton(title: "熄屏", target: nil, action: nil)
+    private let powerButton = MinimalPillButton(title: "熄屏", style: .subtle)
     private let powerHint = NSTextField(wrappingLabelWithString: "")
-    private let recover = NSButton(title: "恢复内置屏", target: nil, action: nil)
+    private let recover = MinimalPillButton(title: "恢复内置屏", style: .subtle)
     private var current = DisplayConsoleSnapshot()
     private var screenNames: [ConnectedDisplay] = []
     private var hasSnapshot = false
@@ -39,6 +61,8 @@ final class DisplayConsoleDashboardView: NSView {
     private var reading = false
     private var refreshRequested = false
     private var busy = false
+    private var pendingExternalBrightness: Int?
+    private var pendingBuiltinBrightness: Int?
     private var startingBlank: UUID?
     private var lastBlankRequest: UUID?
 
@@ -72,30 +96,32 @@ final class DisplayConsoleDashboardView: NSView {
         translatesAutoresizingMaskIntoConstraints = false
         stack.orientation = .vertical
         stack.alignment = .leading
-        stack.spacing = 8
+        stack.spacing = 10
         pin(stack, to: self)
-        widthAnchor.constraint(equalToConstant: 376).isActive = true
+        widthAnchor.constraint(equalToConstant: AppleDesign.contentWidth).isActive = true
 
         let display = body(in: LiquidGlassCardView())
-        let settings = NSButton(title: "系统显示器设置", target: self, action: #selector(openSettings))
-        settings.controlSize = .small
-        let refresh = NSButton(image: NSImage(systemSymbolName: "arrow.clockwise", accessibilityDescription: "刷新屏幕状态")!, target: self, action: #selector(refreshAll))
+        let settings = MinimalPillButton(title: "系统显示器设置", style: .mini, target: self, action: #selector(openSettings))
+        let refresh = NSButton(image: NSImage(systemSymbolName: "arrow.clockwise", accessibilityDescription: "刷新屏幕状态")!.withSymbolConfiguration(.init(pointSize: 11, weight: .medium))!, target: self, action: #selector(refreshAll))
         refresh.isBordered = false
+        refresh.bezelStyle = .inline
+        refresh.contentTintColor = .secondaryLabelColor
         refresh.toolTip = "刷新屏幕状态"
         display.addArrangedSubview(row([heading("当前显示"), NSView(), settings, refresh]))
-        topology.font = .systemFont(ofSize: 12)
+        topology.font = .systemFont(ofSize: 12, weight: .medium)
+        topology.textColor = .labelColor
         display.addArrangedSubview(topology)
         layouts.target = self
         layouts.action = #selector(changeLayout)
-        layouts.segmentDistribution = .fillEqually
         layouts.setAccessibilityLabel("显示布局")
+        layouts.heightAnchor.constraint(equalToConstant: 26).isActive = true
         display.addArrangedSubview(layouts)
         keep.target = self
         keep.action = #selector(keepLayout)
         revert.target = self
         revert.action = #selector(revertLayout)
         countdown.font = .monospacedDigitSystemFont(ofSize: 11, weight: .medium)
-        countdown.textColor = .systemOrange
+        countdown.textColor = AppleDesign.softAmber
         configure(trialRow, views: [countdown, NSView(), revert, keep])
         display.addArrangedSubview(trialRow)
         feedback.font = .systemFont(ofSize: 11)
@@ -110,8 +136,12 @@ final class DisplayConsoleDashboardView: NSView {
         automatic.setAccessibilityLabel("外屏自动亮度")
         automatic.target = self
         automatic.action = #selector(changeAutomatic)
-        configure(autoRow, views: [NSTextField(labelWithString: "外屏自动亮度"), NSView(), automatic])
-        for item in [externalRow, builtinRow, autoRow] { brightness.addArrangedSubview(item) }
+        autoLabel.font = .systemFont(ofSize: 12, weight: .medium)
+        autoLabel.textColor = .labelColor
+        configure(autoRow, views: [autoLabel, NSView(), automatic])
+        for item in [externalRow, externalDivider, builtinRow, autoDivider, autoRow] {
+            brightness.addArrangedSubview(item)
+        }
 
         let power = body(in: powerCard)
         powerButton.target = self
@@ -119,7 +149,7 @@ final class DisplayConsoleDashboardView: NSView {
         recover.target = self
         recover.action = #selector(recoverBuiltin)
         power.addArrangedSubview(row([heading("屏幕电源"), NSView(), recover, powerButton]))
-        powerHint.font = .systemFont(ofSize: 11)
+        powerHint.font = .systemFont(ofSize: 10.5)
         powerHint.textColor = .secondaryLabelColor
         power.addArrangedSubview(powerHint)
     }
@@ -145,9 +175,7 @@ final class DisplayConsoleDashboardView: NSView {
     }
 
     private func heading(_ text: String) -> NSTextField {
-        let label = NSTextField(labelWithString: text)
-        label.font = .systemFont(ofSize: 13, weight: .semibold)
-        return label
+        AppleDesign.makeSectionCaption(text)
     }
 
     private func configure(_ row: NSStackView, views: [NSView]) {
@@ -163,17 +191,24 @@ final class DisplayConsoleDashboardView: NSView {
         return result
     }
 
-    private func configureBrightness(_ row: NSStackView, title: String, slider: NSSlider, value: NSTextField) {
+    private func configureBrightness(_ row: NSStackView, title: String, slider: AppleBrightnessSlider, value: NSTextField) {
         let label = NSTextField(labelWithString: title)
+        label.font = .systemFont(ofSize: 12, weight: .medium)
+        label.textColor = .labelColor
         label.widthAnchor.constraint(equalToConstant: 44).isActive = true
-        value.font = .monospacedDigitSystemFont(ofSize: 11, weight: .regular)
+        value.font = .monospacedDigitSystemFont(ofSize: 11.5, weight: .medium)
+        value.textColor = .secondaryLabelColor
         value.alignment = .right
         value.widthAnchor.constraint(equalToConstant: 43).isActive = true
+        slider.controlSize = .small
         slider.setAccessibilityLabel("\(title)亮度")
         slider.setContentHuggingPriority(.defaultLow, for: .horizontal)
-        slider.isContinuous = false
+        slider.isContinuous = true
         slider.target = self
         slider.action = #selector(changeBrightness(_:))
+        slider.onPointerTrackingFinished = { [weak self] finishedSlider in
+            self?.commitBrightness(finishedSlider)
+        }
         configure(row, views: [label, slider, value])
     }
 
@@ -246,6 +281,7 @@ final class DisplayConsoleDashboardView: NSView {
         for (index, layout) in ScreenPageLayout.allCases.enumerated() {
             layouts.setEnabled(available && trial == nil && current.canApply(layout), forSegment: index)
         }
+        layouts.needsDisplay = true
         trialRow.isHidden = trial == nil
         keep.isEnabled = available && current.blank == .idle && (trial?.expires.timeIntervalSinceNow ?? 0) > 0
         revert.isEnabled = available && current.blank == .idle && trial != nil
@@ -253,22 +289,30 @@ final class DisplayConsoleDashboardView: NSView {
         externalRow.isHidden = current.aoc == nil
         builtinRow.isHidden = current.builtin == nil
         autoRow.isHidden = externalRow.isHidden
+        externalDivider.isHidden = externalRow.isHidden || builtinRow.isHidden
+        autoDivider.isHidden = autoRow.isHidden || (externalRow.isHidden && builtinRow.isHidden)
         brightnessCard.isHidden = current.blank.needsRelease || (externalRow.isHidden && builtinRow.isHidden)
         let auto = io.autoEnabled()
         automatic.state = auto ? .on : .off
         let editable = available && trial == nil && current.canEdit
         automatic.isEnabled = available && (auto || (editable && current.externalBrightness != nil))
-        externalSlider.isEnabled = editable && !auto && current.externalBrightness != nil
-        externalSlider.toolTip = auto ? "关闭外屏自动亮度后可手动调节" : nil
+        externalSlider.isEnabled = editable && current.externalBrightness != nil
+        externalSlider.toolTip = auto
+            ? "当前已开启外屏自动亮度；拖动滑块将自动关闭自动亮度并应用手动值"
+            : "拖动调节 AOC 外接显示器硬件亮度"
+        autoLabel.toolTip = externalSlider.toolTip
         builtinSlider.isEnabled = editable && current.builtinBrightness != nil
-        for (slider, value, label) in [(externalSlider, current.externalBrightness, externalValue),
-                                       (builtinSlider, current.builtinBrightness, builtinValue)] {
+        let displayedExternal = pendingExternalBrightness ?? current.externalBrightness
+        let displayedBuiltin = pendingBuiltinBrightness ?? current.builtinBrightness
+        for (slider, value, label) in [(externalSlider, displayedExternal, externalValue),
+                                       (builtinSlider, displayedBuiltin, builtinValue)] {
             if let value { slider.integerValue = value }
             label.stringValue = value.map { "\($0)%" } ?? "不可读"
         }
         recover.isHidden = !current.mayRecoverBuiltin
         recover.isEnabled = editable && current.mayRecoverBuiltin
         powerButton.title = current.blank.needsRelease ? "恢复背光" : "熄屏"
+        powerButton.pillStyle = current.blank.needsRelease ? .primary : .subtle
         let supportsPower = !active.isEmpty && current.knownScreens
         powerCard.isHidden = !hasSnapshot || !(supportsPower || current.blank.needsRelease || current.mayRecoverBuiltin)
         powerButton.isEnabled = (available && trial == nil && current.canBlank) || (!busy && !reading && current.blank.needsRelease)
@@ -292,6 +336,8 @@ final class DisplayConsoleDashboardView: NSView {
         render()
         Task {
             let result = await work()
+            pendingExternalBrightness = nil
+            pendingBuiltinBrightness = nil
             feedback.stringValue = result
             busy = false
             refreshAll()
@@ -299,12 +345,51 @@ final class DisplayConsoleDashboardView: NSView {
     }
 
     @objc private func changeBrightness(_ sender: NSSlider) {
-        let target = sender === externalSlider ? current.aoc : current.builtin
+        let isExternal = sender === externalSlider
+        guard sender.isEnabled else { return }
+        let value = Int(sender.doubleValue.rounded())
+        if isExternal {
+            externalValue.stringValue = "\(value)%"
+        } else {
+            builtinValue.stringValue = "\(value)%"
+        }
+        // 指针按下/拖拽过程中仅实时刷新百分比，待松手后由 onPointerTrackingFinished 统一提交，
+        // 避免单点滑轨不触发 mouseUp action 的 AppKit 特性，也避免拖拽时高频刷写 DDC/I2C。
+        if let brightnessSlider = sender as? AppleBrightnessSlider, brightnessSlider.isTrackingPointer {
+            return
+        }
+        if let eventType = NSApp.currentEvent?.type,
+           eventType == .leftMouseDown || eventType == .leftMouseDragged {
+            return
+        }
+        commitBrightness(sender)
+    }
+
+    private func commitBrightness(_ sender: NSSlider) {
+        let isExternal = sender === externalSlider
+        let target = isExternal ? current.aoc : current.builtin
         guard sender.isEnabled, let target else { return }
         let value = Int(sender.doubleValue.rounded())
+        if isExternal {
+            externalValue.stringValue = "\(value)%"
+            pendingExternalBrightness = value
+        } else {
+            builtinValue.stringValue = "\(value)%"
+            pendingBuiltinBrightness = value
+        }
+        let wasAutoEnabled = isExternal && io.autoEnabled()
         runOperation("正在调节亮度…") { [io] in
+            if wasAutoEnabled {
+                _ = await io.setAuto(false)
+                guard !io.autoEnabled() else {
+                    return "无法关闭外屏自动亮度，请先手动关闭开关后重试。"
+                }
+            }
             let verified = await Task.detached { io.setBrightness(value, on: target) }.value
-            return verified ? "" : "亮度未能确认，已重新读取。"
+            if verified {
+                return wasAutoEnabled ? "已调至 \(value)%（已关闭外屏自动亮度）" : ""
+            }
+            return "亮度未能确认，已重新读取。"
         }
     }
 

@@ -2,58 +2,38 @@ import AppKit
 import QuartzCore
 
 @MainActor
-private enum PowerPalette {
-    static var primary: NSColor { .labelColor }
-    static var secondary: NSColor { .secondaryLabelColor }
-    static var tertiary: NSColor { .tertiaryLabelColor }
-    static var surface: NSColor { .labelColor.withAlphaComponent(0.028) }
-    static var border: NSColor { .labelColor.withAlphaComponent(0.05) }
-    static var track: NSColor { .labelColor.withAlphaComponent(0.04) }
-
-    static func cg(_ color: NSColor, in view: NSView) -> CGColor {
-        var result: CGColor = color.cgColor
-        view.effectiveAppearance.performAsCurrentDrawingAppearance {
-            result = color.cgColor
-        }
-        return result
-    }
-}
-
-@MainActor
 final class PowerFlowDashboardView: NSView {
     var onHeightChanged: (() -> Void)?
     var onRefreshNearbyDevices: (() -> Void)?
-    private let limitPill = PowerStatusPill()
-    private let modePill = PowerStatusPill()
-    private let adapterPill = PowerStatusPill()
-    private let batteryBar = BatteryChargeBarView()
+
+    private let heroCard = AppleBatteryHeroCard()
     private let nearbyBatteryBars = NearbyDeviceBatteryGroupView()
-    private let flowView = PowerFlowCanvasView()
+    private let flowCard = PowerFlowTopologyCardView()
     private let detailsCard = PowerDetailsCardView()
+
     private var nearbyHeightConstraint: NSLayoutConstraint?
     private var dashboardHeightConstraint: NSLayoutConstraint?
+
+    private static let fixedContentHeight: CGFloat = 80 + 7 + 7 + 136 + 7 + 162 // 399
 
     init(snapshot: PowerFlowSnapshot = .placeholder) {
         super.init(frame: .zero)
         translatesAutoresizingMaskIntoConstraints = false
-        widthAnchor.constraint(equalToConstant: 372).isActive = true
+        widthAnchor.constraint(equalToConstant: AppleDesign.contentWidth).isActive = true
+
         let initialNearbyHeight = nearbyBatteryBars.preferredHeight
         let dashboardHeight = heightAnchor.constraint(
-            equalToConstant: 464 + (initialNearbyHeight - 34)
+            equalToConstant: Self.fixedContentHeight + initialNearbyHeight
         )
         dashboardHeight.isActive = true
         dashboardHeightConstraint = dashboardHeight
 
-        let stateRow = NSStackView(views: [limitPill, modePill, adapterPill])
-        stateRow.orientation = .horizontal
-        stateRow.alignment = .height
-        stateRow.distribution = .fillEqually
-        stateRow.spacing = 8
-        stateRow.translatesAutoresizingMaskIntoConstraints = false
-        stateRow.heightAnchor.constraint(equalToConstant: 32).isActive = true
+        heroCard.translatesAutoresizingMaskIntoConstraints = false
+        heroCard.heightAnchor.constraint(equalToConstant: 80).isActive = true
+        heroCard.onOpenBatterySettings = { [weak self] in
+            self?.openBatterySettings()
+        }
 
-        batteryBar.translatesAutoresizingMaskIntoConstraints = false
-        batteryBar.heightAnchor.constraint(equalToConstant: 38).isActive = true
         nearbyBatteryBars.translatesAutoresizingMaskIntoConstraints = false
         let nearbyHeight = nearbyBatteryBars.heightAnchor.constraint(
             equalToConstant: initialNearbyHeight
@@ -66,15 +46,17 @@ final class PowerFlowDashboardView: NSView {
         nearbyBatteryBars.onRefreshRequested = { [weak self] in
             self?.onRefreshNearbyDevices?()
         }
-        flowView.translatesAutoresizingMaskIntoConstraints = false
-        flowView.heightAnchor.constraint(equalToConstant: 132).isActive = true
-        detailsCard.translatesAutoresizingMaskIntoConstraints = false
-        detailsCard.heightAnchor.constraint(equalToConstant: 188).isActive = true
 
-        let stack = NSStackView(views: [stateRow, batteryBar, nearbyBatteryBars, flowView, detailsCard])
+        flowCard.translatesAutoresizingMaskIntoConstraints = false
+        flowCard.heightAnchor.constraint(equalToConstant: 136).isActive = true
+
+        detailsCard.translatesAutoresizingMaskIntoConstraints = false
+        detailsCard.heightAnchor.constraint(equalToConstant: 162).isActive = true
+
+        let stack = NSStackView(views: [heroCard, nearbyBatteryBars, flowCard, detailsCard])
         stack.orientation = .vertical
         stack.alignment = .width
-        stack.spacing = 10
+        stack.spacing = 7
         stack.translatesAutoresizingMaskIntoConstraints = false
         addSubview(stack)
 
@@ -84,9 +66,7 @@ final class PowerFlowDashboardView: NSView {
             stack.topAnchor.constraint(equalTo: topAnchor),
             stack.bottomAnchor.constraint(equalTo: bottomAnchor)
         ])
-        limitPill.onClick = { [weak self] in
-            self?.openBatterySettings()
-        }
+
         update(snapshot)
     }
 
@@ -94,40 +74,10 @@ final class PowerFlowDashboardView: NSView {
 
     func update(_ snapshot: PowerFlowSnapshot) {
         let routing = PowerFlowRouting(snapshot: snapshot)
-        let limit = snapshot.chargeLimitPercent.map { "限制 \($0)%" } ?? "系统管理"
-        limitPill.update(title: limit, symbol: "battery.75percent")
-        limitPill.toolTip = "点击打开 macOS 电池设置调整充电限制"
-
-        let modeSymbol: String
-        switch routing.mode {
-        case .adapterCharging:
-            modeSymbol = "bolt.fill"
-        case .adapterDirect:
-            modeSymbol = "pause.fill"
-        case .batteryOnly:
-            modeSymbol = "battery.50percent"
-        case .adapterWithBatteryAssist:
-            modeSymbol = "arrow.triangle.merge"
-        }
-        modePill.update(title: routing.title, symbol: modeSymbol)
-
-        // 顶部显示当前实际输入功率；适配器额定能力在下方详情中单独显示，避免把
-        // 固定的 65 W 额定值误认为实时功率。
-        let actualInput: Double?
-        if snapshot.externalConnected {
-            actualInput = routing.adapterOutputWatts > 0
-                ? routing.adapterOutputWatts
-                : snapshot.inputWatts
-        } else {
-            actualInput = nil
-        }
-        let adapter = actualInput.map { String(format: "输入 %.1fW", $0) } ?? "输入 --"
-        adapterPill.update(title: adapter, symbol: "powerplug.fill")
-
-        batteryBar.update(snapshot)
+        heroCard.update(snapshot, routing: routing)
         nearbyBatteryBars.update(snapshot.nearbyDevices, peripherals: snapshot.wirelessPeripherals)
         syncLayoutHeights(notify: true)
-        flowView.update(snapshot)
+        flowCard.update(snapshot)
         detailsCard.update(snapshot)
 
         setAccessibilityRole(.group)
@@ -136,8 +86,8 @@ final class PowerFlowDashboardView: NSView {
     }
 
     func setAnimationsActive(_ active: Bool) {
-        batteryBar.setAnimationsActive(active)
-        flowView.setAnimationsActive(active)
+        heroCard.setAnimationsActive(active)
+        flowCard.setAnimationsActive(active)
     }
 
     private func openBatterySettings() {
@@ -161,7 +111,7 @@ final class PowerFlowDashboardView: NSView {
 
     private func syncLayoutHeights(notify: Bool) {
         let nearbyHeight = nearbyBatteryBars.preferredHeight
-        let dashHeight = 464 + (nearbyHeight - 34)
+        let dashHeight = Self.fixedContentHeight + nearbyHeight
         let changed = nearbyHeightConstraint?.constant != nearbyHeight
             || dashboardHeightConstraint?.constant != dashHeight
         nearbyHeightConstraint?.constant = nearbyHeight
@@ -177,71 +127,242 @@ final class PowerFlowDashboardView: NSView {
     }
 }
 
+// MARK: - Apple Minimalist Battery Hero Card
+
+@MainActor
+private final class AppleBatteryHeroCard: LiquidGlassCardView {
+    var onOpenBatterySettings: (() -> Void)?
+
+    private let percentLabel = NSTextField(labelWithString: "--%")
+    private let statusIcon = NSImageView()
+    private let limitButton = MinimalPillButton(title: "系统管理 ›", style: .mini)
+    private let summaryLabel = NSTextField(labelWithString: "正在读取电源状态…")
+    private let inputWattsLabel = NSTextField(labelWithString: "")
+    private let progressBar = AppleThinProgressBar(value: 0, color: AppleDesign.softGreen, height: 5)
+
+    private var isCharging = false
+    private var animationsAllowed = true
+    private var pulseActive = false
+
+    override init(frame: NSRect = .zero) {
+        super.init(frame: frame)
+        allowsHoverHighlight = false
+
+        percentLabel.font = .monospacedDigitSystemFont(ofSize: 28, weight: .semibold)
+        percentLabel.textColor = .labelColor
+        percentLabel.translatesAutoresizingMaskIntoConstraints = false
+
+        statusIcon.symbolConfiguration = .init(pointSize: 13, weight: .semibold)
+        statusIcon.contentTintColor = .secondaryLabelColor
+        statusIcon.wantsLayer = true
+        statusIcon.translatesAutoresizingMaskIntoConstraints = false
+
+        limitButton.target = self
+        limitButton.action = #selector(limitTapped)
+        limitButton.toolTip = "点击打开 macOS 电池设置调整充电限制"
+        limitButton.translatesAutoresizingMaskIntoConstraints = false
+
+        summaryLabel.font = .systemFont(ofSize: 11.5, weight: .medium)
+        summaryLabel.textColor = .secondaryLabelColor
+        summaryLabel.lineBreakMode = .byTruncatingTail
+        summaryLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        summaryLabel.translatesAutoresizingMaskIntoConstraints = false
+
+        inputWattsLabel.font = .monospacedDigitSystemFont(ofSize: 11.5, weight: .medium)
+        inputWattsLabel.textColor = .secondaryLabelColor
+        inputWattsLabel.alignment = .right
+        inputWattsLabel.setContentHuggingPriority(.required, for: .horizontal)
+        inputWattsLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
+        inputWattsLabel.translatesAutoresizingMaskIntoConstraints = false
+
+        addSubview(percentLabel)
+        addSubview(statusIcon)
+        addSubview(limitButton)
+        addSubview(summaryLabel)
+        addSubview(inputWattsLabel)
+        addSubview(progressBar)
+
+        NSLayoutConstraint.activate([
+            percentLabel.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 14),
+            percentLabel.topAnchor.constraint(equalTo: topAnchor, constant: 8),
+
+            statusIcon.leadingAnchor.constraint(equalTo: percentLabel.trailingAnchor, constant: 7),
+            statusIcon.centerYAnchor.constraint(equalTo: percentLabel.centerYAnchor, constant: 1),
+            statusIcon.widthAnchor.constraint(equalToConstant: 16),
+            statusIcon.heightAnchor.constraint(equalToConstant: 16),
+
+            limitButton.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -14),
+            limitButton.centerYAnchor.constraint(equalTo: percentLabel.centerYAnchor),
+
+            summaryLabel.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 14),
+            summaryLabel.topAnchor.constraint(equalTo: percentLabel.bottomAnchor, constant: 1),
+            summaryLabel.trailingAnchor.constraint(lessThanOrEqualTo: inputWattsLabel.leadingAnchor, constant: -8),
+
+            inputWattsLabel.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -14),
+            inputWattsLabel.centerYAnchor.constraint(equalTo: summaryLabel.centerYAnchor),
+
+            progressBar.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 14),
+            progressBar.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -14),
+            progressBar.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -10)
+        ])
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    func update(_ snapshot: PowerFlowSnapshot, routing: PowerFlowRouting) {
+        let level = min(max(snapshot.batteryLevel ?? 0, 0), 1)
+        isCharging = snapshot.isCharging
+
+        percentLabel.stringValue = snapshot.batteryLevel.map { "\(Int(($0 * 100).rounded()))%" } ?? "--%"
+
+        let symbolName: String
+        let iconTint: NSColor
+        switch routing.mode {
+        case .adapterCharging:
+            symbolName = "bolt.fill"
+            iconTint = AppleDesign.softGreen
+            summaryLabel.stringValue = "外接电源 · 正在充电"
+        case .adapterDirect:
+            symbolName = "powerplug.fill"
+            iconTint = .secondaryLabelColor
+            summaryLabel.stringValue = "适配器直供 · 电池待机"
+        case .batteryOnly:
+            symbolName = level <= 0.2 ? "battery.25percent" : "battery.75percent"
+            iconTint = level <= 0.2 ? AppleDesign.softRed : .secondaryLabelColor
+            summaryLabel.stringValue = "正在使用电池"
+        case .adapterWithBatteryAssist:
+            symbolName = "arrow.triangle.merge"
+            iconTint = AppleDesign.softAmber
+            summaryLabel.stringValue = "混合供电 · 电池辅助"
+        }
+        statusIcon.image = NSImage(systemSymbolName: symbolName, accessibilityDescription: nil)
+        statusIcon.contentTintColor = iconTint
+
+        let limitTitle = snapshot.chargeLimitPercent.map { "限制 \($0)% ›" } ?? "系统管理 ›"
+        if limitButton.title != limitTitle {
+            limitButton.title = limitTitle
+            limitButton.setAccessibilityLabel(limitTitle)
+        }
+
+        if snapshot.externalConnected {
+            let actualInput = routing.adapterOutputWatts > 0 ? routing.adapterOutputWatts : snapshot.inputWatts
+            inputWattsLabel.stringValue = actualInput.map { String(format: "输入 %.1f W", $0) } ?? "输入 --"
+        } else {
+            let discharge = routing.batteryToLoadsWatts
+            inputWattsLabel.stringValue = discharge > 0.05 ? String(format: "输出 %.1f W", discharge) : ""
+        }
+
+        let barColor = AppleDesign.metricAccent(for: snapshot.batteryLevel, invertForBattery: true)
+        progressBar.update(value: level, color: barColor)
+        updatePulse()
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        updatePulse()
+    }
+
+    func setAnimationsActive(_ active: Bool) {
+        guard animationsAllowed != active else { return }
+        animationsAllowed = active
+        updatePulse()
+    }
+
+    private func updatePulse() {
+        let shouldPulse = animationsAllowed && window != nil && isCharging && !AppleDesign.reduceMotion
+        guard shouldPulse != pulseActive else { return }
+        pulseActive = shouldPulse
+        statusIcon.layer?.removeAnimation(forKey: "boltPulse")
+        guard shouldPulse else { return }
+        let pulse = CABasicAnimation(keyPath: "opacity")
+        pulse.fromValue = 1.0
+        pulse.toValue = 0.4
+        pulse.duration = 0.95
+        pulse.autoreverses = true
+        pulse.repeatCount = .infinity
+        pulse.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+        statusIcon.layer?.add(pulse, forKey: "boltPulse")
+    }
+
+    @objc private func limitTapped() {
+        onOpenBatterySettings?()
+    }
+}
+
+// MARK: - Nearby Apple Devices & Wireless Peripherals (Apple Batteries Widget Style)
+
 @MainActor
 private final class NearbyDeviceBatteryGroupView: NSView {
-    private var rows: [NearbyAppleDeviceKind: NearbyDeviceBatteryBarView] = [:]
+    private var appleRows: [NearbyAppleDeviceKind: NearbyDeviceBatteryRowView] = [:]
     private var peripheralRowIDs: [String] = []
-    private var peripheralRows: [NearbyDeviceBatteryBarView] = []
-    private let rowsStack = NSStackView()
+    private var peripheralRows: [NearbyDeviceBatteryRowView] = []
+    private let groupedContainer = AppleInsetGroupedContainer()
     private let refreshButton = NSButton()
     private let disclosure = NSButton()
+
     var onExpansionChanged: ((Bool) -> Void)?
     var onRefreshRequested: (() -> Void)?
+
     private(set) var isExpanded = UserDefaults.standard.object(
         forKey: "nearbyDevicesExpanded"
     ) as? Bool ?? true
 
+    private static let headerHeight: CGFloat = 20
+    private static let rowHeight: CGFloat = 28
+    private static let stackGap: CGFloat = 4
+
     var preferredHeight: CGFloat {
-        guard isExpanded else { return 34 }
+        guard isExpanded else { return Self.headerHeight }
         let totalRows = NearbyAppleDeviceKind.allCases.count + peripheralRows.count
-        let rowsHeight = CGFloat(totalRows) * 28 + CGFloat(max(0, totalRows - 1)) * 5
-        return 32 + rowsHeight
+        let separators = CGFloat(max(0, totalRows - 1)) * 0.5
+        let cardHeight = 8 + CGFloat(totalRows) * Self.rowHeight + separators
+        return Self.headerHeight + Self.stackGap + cardHeight
     }
 
     override init(frame: NSRect) {
         super.init(frame: frame)
-        let rowViews = NearbyAppleDeviceKind.allCases.map { kind in
-            let row = NearbyDeviceBatteryBarView(kind: kind)
-            rows[kind] = row
+
+        let baseRows: [NSView] = NearbyAppleDeviceKind.allCases.map { kind in
+            let row = NearbyDeviceBatteryRowView(kind: kind)
+            appleRows[kind] = row
             return row
         }
-        rowsStack.setViews(rowViews, in: .top)
-        rowsStack.orientation = .vertical
-        rowsStack.alignment = .width
-        rowsStack.distribution = .fill
-        rowsStack.spacing = 5
+        groupedContainer.setRows(baseRows, separatorLeadingInset: 38)
 
-        let title = NSTextField(labelWithString: "附近与外设")
-        title.font = .systemFont(ofSize: 11.5, weight: .semibold)
-        title.textColor = PowerPalette.secondary
+        let title = AppleDesign.makeSectionCaption("附近与外设")
         let headerSpacer = NSView()
         headerSpacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
+
         refreshButton.isBordered = false
         refreshButton.bezelStyle = .inline
-        refreshButton.image = NSImage(systemSymbolName: "arrow.clockwise", accessibilityDescription: "立即刷新附近设备与无线外设")
-        refreshButton.contentTintColor = PowerPalette.secondary
+        refreshButton.image = NSImage(systemSymbolName: "arrow.clockwise", accessibilityDescription: "立即刷新附近设备与无线外设")?
+            .withSymbolConfiguration(.init(pointSize: 11, weight: .medium))
+        refreshButton.contentTintColor = .secondaryLabelColor
         refreshButton.toolTip = "立即重新扫描已配对的 Apple 设备及蓝牙/无线外设电量"
         refreshButton.target = self
         refreshButton.action = #selector(refreshTapped)
+
         disclosure.isBordered = false
         disclosure.bezelStyle = .inline
         disclosure.target = self
         disclosure.action = #selector(toggleExpanded)
+
         let header = NSStackView(views: [title, headerSpacer, refreshButton, disclosure])
         header.orientation = .horizontal
         header.alignment = .centerY
-        header.spacing = 6
-        header.heightAnchor.constraint(equalToConstant: 28).isActive = true
+        header.spacing = 8
+        header.edgeInsets = NSEdgeInsets(top: 0, left: 4, bottom: 0, right: 4)
+        header.heightAnchor.constraint(equalToConstant: Self.headerHeight).isActive = true
 
-        let stack = NSStackView(views: [header, rowsStack])
+        let stack = NSStackView(views: [header, groupedContainer])
         stack.orientation = .vertical
         stack.alignment = .width
-        stack.spacing = 4
+        stack.spacing = Self.stackGap
         stack.translatesAutoresizingMaskIntoConstraints = false
         addSubview(stack)
         NSLayoutConstraint.activate([
-            stack.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 2),
-            stack.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -2),
+            stack.leadingAnchor.constraint(equalTo: leadingAnchor),
+            stack.trailingAnchor.constraint(equalTo: trailingAnchor),
             stack.topAnchor.constraint(equalTo: topAnchor),
             stack.bottomAnchor.constraint(equalTo: bottomAnchor)
         ])
@@ -255,20 +376,17 @@ private final class NearbyDeviceBatteryGroupView: NSView {
     func update(_ devices: [NearbyAppleDeviceBattery], peripherals: [WirelessPeripheralBattery] = []) {
         let values = Dictionary(uniqueKeysWithValues: devices.map { ($0.kind, $0) })
         for kind in NearbyAppleDeviceKind.allCases {
-            rows[kind]?.update(values[kind] ?? .placeholder(for: kind))
+            appleRows[kind]?.update(values[kind] ?? .placeholder(for: kind))
         }
         let incomingIDs = peripherals.map(\.id)
         if incomingIDs != peripheralRowIDs {
-            for old in peripheralRows {
-                rowsStack.removeArrangedSubview(old)
-                old.removeFromSuperview()
-            }
             peripheralRows = peripherals.map { item in
-                let row = NearbyDeviceBatteryBarView(symbol: item.symbol, title: item.name)
-                rowsStack.addArrangedSubview(row)
-                return row
+                NearbyDeviceBatteryRowView(symbol: item.symbol, title: item.name)
             }
             peripheralRowIDs = incomingIDs
+            var allRows: [NSView] = NearbyAppleDeviceKind.allCases.compactMap { appleRows[$0] }
+            allRows.append(contentsOf: peripheralRows)
+            groupedContainer.setRows(allRows, separatorLeadingInset: 38)
         }
         for (row, item) in zip(peripheralRows, peripherals) {
             row.updatePeripheral(item)
@@ -287,24 +405,22 @@ private final class NearbyDeviceBatteryGroupView: NSView {
     }
 
     private func applyExpansion() {
-        rowsStack.isHidden = !isExpanded
+        groupedContainer.isHidden = !isExpanded
         disclosure.image = NSImage(
             systemSymbolName: isExpanded ? "chevron.up" : "chevron.down",
             accessibilityDescription: nil
-        )
-        disclosure.contentTintColor = PowerPalette.secondary
+        )?.withSymbolConfiguration(.init(pointSize: 10.5, weight: .semibold))
+        disclosure.contentTintColor = .secondaryLabelColor
         disclosure.setAccessibilityLabel(isExpanded ? "折叠附近与外设" : "展开附近与外设")
     }
 }
 
 @MainActor
-private final class NearbyDeviceBatteryBarView: NSView {
-    private let track = CALayer()
-    private let fill = CAGradientLayer()
+private final class NearbyDeviceBatteryRowView: NSView {
     private let icon = NSImageView()
     private let nameLabel = NSTextField(labelWithString: "")
+    private let miniBar = AppleThinProgressBar(value: 0, color: AppleDesign.softGreen, height: 3.5)
     private let valueLabel = NSTextField(labelWithString: "正在搜索…")
-    private var level: Double?
 
     convenience init(kind: NearbyAppleDeviceKind) {
         self.init(symbol: kind.symbolName, title: kind.displayName)
@@ -312,365 +428,137 @@ private final class NearbyDeviceBatteryBarView: NSView {
 
     init(symbol: String, title: String) {
         super.init(frame: .zero)
-        wantsLayer = true
+        translatesAutoresizingMaskIntoConstraints = false
         heightAnchor.constraint(equalToConstant: 28).isActive = true
 
-        track.backgroundColor = PowerPalette.cg(PowerPalette.track, in: self)
-        track.borderColor = PowerPalette.cg(PowerPalette.border, in: self)
-        track.borderWidth = 0.75
-        layer?.addSublayer(track)
-
-        fill.colors = [
-            NSColor.systemBlue.withAlphaComponent(0.44).cgColor,
-            NSColor.systemTeal.withAlphaComponent(0.25).cgColor
-        ]
-        fill.startPoint = CGPoint(x: 0, y: 0.5)
-        fill.endPoint = CGPoint(x: 1, y: 0.5)
-        layer?.addSublayer(fill)
-
         icon.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)
-        icon.contentTintColor = PowerPalette.secondary
-        icon.symbolConfiguration = .init(pointSize: 11, weight: .semibold)
+        icon.contentTintColor = .secondaryLabelColor
+        icon.symbolConfiguration = .init(pointSize: 12, weight: .medium)
         icon.translatesAutoresizingMaskIntoConstraints = false
 
         nameLabel.stringValue = title
-        nameLabel.font = .systemFont(ofSize: 10.5, weight: .semibold)
-        nameLabel.textColor = PowerPalette.primary
+        nameLabel.font = .systemFont(ofSize: 12, weight: .medium)
+        nameLabel.textColor = .labelColor
         nameLabel.lineBreakMode = .byTruncatingMiddle
+        nameLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         nameLabel.translatesAutoresizingMaskIntoConstraints = false
 
-        valueLabel.font = .monospacedDigitSystemFont(ofSize: 10.5, weight: .semibold)
-        valueLabel.textColor = PowerPalette.secondary
+        miniBar.isHidden = true
+
+        valueLabel.font = .monospacedDigitSystemFont(ofSize: 11.5, weight: .medium)
+        valueLabel.textColor = .secondaryLabelColor
         valueLabel.alignment = .right
+        valueLabel.setContentHuggingPriority(.required, for: .horizontal)
+        valueLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
         valueLabel.translatesAutoresizingMaskIntoConstraints = false
 
         addSubview(icon)
         addSubview(nameLabel)
+        addSubview(miniBar)
         addSubview(valueLabel)
+
         NSLayoutConstraint.activate([
-            icon.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 10),
+            icon.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 13),
             icon.centerYAnchor.constraint(equalTo: centerYAnchor),
             icon.widthAnchor.constraint(equalToConstant: 16),
             icon.heightAnchor.constraint(equalToConstant: 16),
-            nameLabel.leadingAnchor.constraint(equalTo: icon.trailingAnchor, constant: 7),
+
+            nameLabel.leadingAnchor.constraint(equalTo: icon.trailingAnchor, constant: 9),
             nameLabel.centerYAnchor.constraint(equalTo: centerYAnchor),
-            nameLabel.widthAnchor.constraint(lessThanOrEqualToConstant: 178),
-            valueLabel.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -10),
+            nameLabel.trailingAnchor.constraint(lessThanOrEqualTo: miniBar.leadingAnchor, constant: -8),
+
+            valueLabel.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -13),
             valueLabel.centerYAnchor.constraint(equalTo: centerYAnchor),
-            valueLabel.leadingAnchor.constraint(greaterThanOrEqualTo: nameLabel.trailingAnchor, constant: 8)
+
+            miniBar.trailingAnchor.constraint(equalTo: valueLabel.leadingAnchor, constant: -8),
+            miniBar.centerYAnchor.constraint(equalTo: centerYAnchor),
+            miniBar.widthAnchor.constraint(equalToConstant: 42)
         ])
+
         setAccessibilityRole(.progressIndicator)
         setAccessibilityLabel(title)
     }
 
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 
-    override func layout() {
-        super.layout()
-        let rect = bounds.insetBy(dx: 0.5, dy: 0.5)
-        track.frame = rect
-        track.cornerRadius = rect.height / 2
-        let width = level.map { rect.width * CGFloat($0) } ?? 0
-        fill.frame = NSRect(x: rect.minX, y: rect.minY, width: width, height: rect.height)
-        fill.cornerRadius = rect.height / 2
-    }
-
     func update(_ device: NearbyAppleDeviceBattery) {
         nameLabel.stringValue = device.name
-        level = device.level.map { min(max($0, 0), 1) }
+        let clamped = device.level.map { min(max($0, 0), 1) }
         switch device.availability {
         case .available:
-            let percent = Int(((level ?? 0) * 100).rounded())
-            valueLabel.stringValue = device.isCharging ? "\(percent)% 充电中" : "\(percent)%"
-            valueLabel.textColor = PowerPalette.primary
+            let pct = Int(((clamped ?? 0) * 100).rounded())
+            valueLabel.stringValue = device.isCharging ? "\(pct)% 充电中" : "\(pct)%"
+            valueLabel.textColor = (clamped ?? 1) <= 0.2 ? AppleDesign.softRed : .labelColor
+            miniBar.isHidden = false
+            miniBar.update(value: clamped ?? 0, color: AppleDesign.metricAccent(for: clamped, invertForBattery: true))
             toolTip = device.lastUpdated.map {
                 "更新于 \($0.formatted(date: .omitted, time: .standard))"
             }
         case .scanning:
             valueLabel.stringValue = "正在搜索…"
-            valueLabel.textColor = PowerPalette.secondary
+            valueLabel.textColor = .tertiaryLabelColor
+            miniBar.isHidden = true
             toolTip = "正在搜索同一局域网中的已配对设备"
         case .pairingRequired:
             valueLabel.stringValue = "需开启 Wi‑Fi 同步"
-            valueLabel.textColor = NSColor.systemOrange.withAlphaComponent(0.90)
+            valueLabel.textColor = AppleDesign.softAmber
+            miniBar.isHidden = true
             toolTip = "请先用数据线连接并信任此 Mac，再在 Finder 中开启“连接到 Wi‑Fi 时显示此设备”"
         case .notFound:
             valueLabel.stringValue = device.lastUpdated.map {
                 "上次 \($0.formatted(date: .omitted, time: .shortened))"
             } ?? "未发现"
-            valueLabel.textColor = PowerPalette.tertiary
+            valueLabel.textColor = .tertiaryLabelColor
+            miniBar.isHidden = true
             toolTip = "设备未在附近，或尚未与这台 Mac 配对"
         }
-        fill.colors = (level ?? 1) <= 0.2
-            ? [NSColor.systemRed.withAlphaComponent(0.55).cgColor, NSColor.systemOrange.withAlphaComponent(0.30).cgColor]
-            : [NSColor.systemBlue.withAlphaComponent(0.44).cgColor, NSColor.systemTeal.withAlphaComponent(0.25).cgColor]
         setAccessibilityLabel(device.name)
         setAccessibilityValue(valueLabel.stringValue)
-        needsLayout = true
     }
 
     func updatePeripheral(_ item: WirelessPeripheralBattery) {
         let clampedPercent = min(max(item.percent, 0), 100)
+        let ratio = Double(clampedPercent) / 100.0
         icon.image = NSImage(systemSymbolName: item.symbol, accessibilityDescription: nil)
-        icon.contentTintColor = clampedPercent <= 20 ? .systemRed : PowerPalette.secondary
+        icon.contentTintColor = clampedPercent <= 20 ? AppleDesign.softRed : .secondaryLabelColor
         nameLabel.stringValue = item.name
-        level = Double(clampedPercent) / 100.0
         valueLabel.stringValue = item.isCharging ? "\(clampedPercent)% 充电中" : "\(clampedPercent)%"
-        valueLabel.textColor = clampedPercent <= 20 ? .systemRed : PowerPalette.primary
+        valueLabel.textColor = clampedPercent <= 20 ? AppleDesign.softRed : .labelColor
+        miniBar.isHidden = false
+        miniBar.update(value: ratio, color: AppleDesign.metricAccent(for: ratio, invertForBattery: true))
         toolTip = item.isCharging ? "\(item.name) · 充电中（\(clampedPercent)%）" : "\(item.name) · 剩余电量 \(clampedPercent)%"
-        fill.colors = clampedPercent <= 20
-            ? [NSColor.systemRed.withAlphaComponent(0.55).cgColor, NSColor.systemOrange.withAlphaComponent(0.30).cgColor]
-            : [NSColor.systemBlue.withAlphaComponent(0.44).cgColor, NSColor.systemTeal.withAlphaComponent(0.25).cgColor]
         setAccessibilityLabel(item.name)
         setAccessibilityValue(valueLabel.stringValue)
-        needsLayout = true
     }
 }
 
+// MARK: - Power Flow Topology Card (Zero Truncation + 4 Real Supply Topologies)
+
 @MainActor
-private final class PowerStatusPill: NSView {
-    private let icon = NSImageView()
-    private let label = NSTextField(labelWithString: "")
-    var onClick: (() -> Void)? {
-        didSet {
-            setAccessibilityRole(onClick == nil ? .group : .button)
-        }
-    }
+private final class PowerFlowTopologyCardView: LiquidGlassCardView {
+    private let canvas = PowerFlowCanvasView()
 
-    override init(frame: NSRect) {
+    override init(frame: NSRect = .zero) {
         super.init(frame: frame)
-        wantsLayer = true
-        layer?.cornerRadius = 16
-        layer?.cornerCurve = .continuous
-        layer?.borderWidth = 0.75
-        applyMenuChrome()
-
-        icon.contentTintColor = PowerPalette.secondary
-        icon.symbolConfiguration = .init(pointSize: 10, weight: .semibold)
-        icon.translatesAutoresizingMaskIntoConstraints = false
-        label.font = .systemFont(ofSize: 10.5, weight: .semibold)
-        label.textColor = PowerPalette.primary
-        label.lineBreakMode = .byTruncatingTail
-        label.translatesAutoresizingMaskIntoConstraints = false
-
-        addSubview(icon)
-        addSubview(label)
+        allowsHoverHighlight = false
+        canvas.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(canvas)
         NSLayoutConstraint.activate([
-            icon.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 9),
-            icon.centerYAnchor.constraint(equalTo: centerYAnchor),
-            icon.widthAnchor.constraint(equalToConstant: 13),
-            icon.heightAnchor.constraint(equalToConstant: 13),
-            label.leadingAnchor.constraint(equalTo: icon.trailingAnchor, constant: 5),
-            label.trailingAnchor.constraint(lessThanOrEqualTo: trailingAnchor, constant: -7),
-            label.centerYAnchor.constraint(equalTo: centerYAnchor)
+            canvas.leadingAnchor.constraint(equalTo: leadingAnchor),
+            canvas.trailingAnchor.constraint(equalTo: trailingAnchor),
+            canvas.topAnchor.constraint(equalTo: topAnchor),
+            canvas.bottomAnchor.constraint(equalTo: bottomAnchor)
         ])
     }
 
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
-
-    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
-
-    override func viewDidChangeEffectiveAppearance() {
-        super.viewDidChangeEffectiveAppearance()
-        applyMenuChrome()
-    }
-
-    private func applyMenuChrome() {
-        layer?.backgroundColor = PowerPalette.cg(PowerPalette.surface, in: self)
-        layer?.borderColor = PowerPalette.cg(PowerPalette.border, in: self)
-    }
-
-    override func mouseDown(with event: NSEvent) {
-        guard let onClick else {
-            super.mouseDown(with: event)
-            return
-        }
-        onClick()
-    }
-
-    // 图标和文字是子视图；将命中测试统一收敛到胶囊本身，避免点到文字时
-    // 事件被 NSTextField/NSImageView 吃掉，导致“点击电池设置”偶尔无效。
-    // 注意：point 是父视图坐标系，需先转本地再判定，且不能吞掉范围外的点击。
-    override func hitTest(_ point: NSPoint) -> NSView? {
-        guard onClick != nil else { return super.hitTest(point) }
-        let local = superview.map { convert(point, from: $0) } ?? point
-        return bounds.contains(local) ? self : nil
-    }
-
-    override func resetCursorRects() {
-        super.resetCursorRects()
-        if onClick != nil {
-            addCursorRect(bounds, cursor: .pointingHand)
-        }
-    }
-
-    func update(title: String, symbol: String) {
-        label.stringValue = title
-        icon.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)
-        setAccessibilityLabel(title)
-    }
-}
-
-@MainActor
-private final class BatteryChargeBarView: NSView {
-    private let track = CALayer()
-    private let fill = CAGradientLayer()
-    private let shimmer = CAGradientLayer()
-    private let label = NSTextField(labelWithString: "--%")
-    private let stateLabel = NSTextField(labelWithString: "正在读取电池")
-    private let powerIcon = NSImageView()
-    private var level: Double = 0
-    private var isCharging = false
-    private var animationsAllowed = true
-    private var chargingMotionActive = false
-
-    override init(frame: NSRect) {
-        super.init(frame: frame)
-        wantsLayer = true
-
-        track.backgroundColor = PowerPalette.cg(PowerPalette.track, in: self)
-        track.borderColor = PowerPalette.cg(PowerPalette.border, in: self)
-        track.borderWidth = 0.75
-        layer?.addSublayer(track)
-
-        fill.colors = [
-            NSColor.systemGreen.withAlphaComponent(0.92).cgColor,
-            NSColor(red: 0.03, green: 0.64, blue: 0.31, alpha: 0.78).cgColor
-        ]
-        fill.startPoint = CGPoint(x: 0, y: 0.5)
-        fill.endPoint = CGPoint(x: 1, y: 0.5)
-        fill.masksToBounds = true
-        layer?.addSublayer(fill)
-
-        shimmer.colors = [
-            NSColor.clear.cgColor,
-            NSColor.white.withAlphaComponent(0.38).cgColor,
-            NSColor.clear.cgColor
-        ]
-        shimmer.startPoint = CGPoint(x: 0, y: 0.5)
-        shimmer.endPoint = CGPoint(x: 1, y: 0.5)
-        shimmer.locations = [0, 0.5, 1]
-        fill.addSublayer(shimmer)
-
-        label.font = .monospacedDigitSystemFont(ofSize: 14, weight: .bold)
-        label.textColor = .white
-        label.translatesAutoresizingMaskIntoConstraints = false
-
-        powerIcon.contentTintColor = .white
-        powerIcon.symbolConfiguration = .init(pointSize: 12, weight: .semibold)
-        powerIcon.translatesAutoresizingMaskIntoConstraints = false
-
-        stateLabel.font = .systemFont(ofSize: 10.5, weight: .medium)
-        stateLabel.textColor = PowerPalette.secondary
-        stateLabel.alignment = .right
-        stateLabel.translatesAutoresizingMaskIntoConstraints = false
-
-        addSubview(label)
-        addSubview(powerIcon)
-        addSubview(stateLabel)
-        NSLayoutConstraint.activate([
-            label.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 14),
-            label.centerYAnchor.constraint(equalTo: centerYAnchor),
-            powerIcon.leadingAnchor.constraint(equalTo: label.trailingAnchor, constant: 8),
-            powerIcon.centerYAnchor.constraint(equalTo: centerYAnchor),
-            powerIcon.widthAnchor.constraint(equalToConstant: 16),
-            powerIcon.heightAnchor.constraint(equalToConstant: 16),
-            stateLabel.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -14),
-            stateLabel.centerYAnchor.constraint(equalTo: centerYAnchor),
-            stateLabel.leadingAnchor.constraint(greaterThanOrEqualTo: powerIcon.trailingAnchor, constant: 10)
-        ])
-    }
-
-    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
-
-    override func layout() {
-        super.layout()
-        let rect = bounds.insetBy(dx: 0.5, dy: 0.5)
-        track.frame = rect
-        track.cornerRadius = rect.height / 2
-        CATransaction.begin()
-        CATransaction.setDisableActions(true)
-        applyFillFrame(in: rect)
-        CATransaction.commit()
-    }
 
     func update(_ snapshot: PowerFlowSnapshot) {
-        let routing = PowerFlowRouting(snapshot: snapshot)
-        level = min(max(snapshot.batteryLevel ?? 0, 0), 1)
-        isCharging = snapshot.isCharging
-        label.stringValue = snapshot.batteryLevel.map { "\(Int(($0 * 100).rounded()))%" } ?? "--%"
-        powerIcon.image = NSImage(
-            systemSymbolName: snapshot.isCharging
-                ? "bolt.fill"
-                : (snapshot.externalConnected ? "powerplug.fill" : "battery.50percent"),
-            accessibilityDescription: nil
-        )
-        switch routing.mode {
-        case .adapterCharging:
-            stateLabel.stringValue = "外接电源 · 充电中"
-        case .adapterDirect:
-            stateLabel.stringValue = "适配器直供 · 电池待机"
-        case .batteryOnly:
-            stateLabel.stringValue = "正在使用电池"
-        case .adapterWithBatteryAssist:
-            stateLabel.stringValue = "混合供电 · 电池辅助"
-        }
-        fill.colors = level <= 0.2
-            ? [NSColor.systemRed.cgColor, NSColor.systemOrange.cgColor]
-            : [NSColor.systemGreen.withAlphaComponent(0.92).cgColor, NSColor.systemGreen.withAlphaComponent(0.68).cgColor]
-        let rect = bounds.insetBy(dx: 0.5, dy: 0.5)
-        CATransaction.begin()
-        CATransaction.setAnimationDuration(0.45)
-        CATransaction.setAnimationTimingFunction(.init(name: .easeInEaseOut))
-        applyFillFrame(in: rect)
-        CATransaction.commit()
-        updateChargingMotion()
-    }
-
-    private func applyFillFrame(in rect: NSRect) {
-        let width = max(rect.height, rect.width * level)
-        fill.frame = NSRect(x: rect.minX, y: rect.minY, width: width, height: rect.height)
-        fill.cornerRadius = rect.height / 2
-        shimmer.frame = fill.bounds
-    }
-
-    override func viewDidMoveToWindow() {
-        super.viewDidMoveToWindow()
-        updateChargingMotion()
+        canvas.update(snapshot)
     }
 
     func setAnimationsActive(_ active: Bool) {
-        guard animationsAllowed != active else { return }
-        animationsAllowed = active
-        updateChargingMotion()
-    }
-
-    private func updateChargingMotion() {
-        let shouldAnimate = animationsAllowed && window != nil && isCharging && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
-        guard shouldAnimate != chargingMotionActive else { return }
-        chargingMotionActive = shouldAnimate
-        powerIcon.layer?.removeAnimation(forKey: "boltPulse")
-        shimmer.removeAnimation(forKey: "shimmer")
-        shimmer.opacity = 0
-        guard shouldAnimate else { return }
-
-        shimmer.opacity = 1
-        let slide = CABasicAnimation(keyPath: "locations")
-        slide.fromValue = [-0.5, -0.25, 0]
-        slide.toValue = [1, 1.25, 1.5]
-        slide.duration = 1.55
-        slide.repeatCount = .infinity
-        shimmer.add(slide, forKey: "shimmer")
-
-        powerIcon.wantsLayer = true
-        let pulse = CABasicAnimation(keyPath: "opacity")
-        pulse.fromValue = 1
-        pulse.toValue = 0.35
-        pulse.duration = 0.85
-        pulse.autoreverses = true
-        pulse.repeatCount = .infinity
-        pulse.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
-        powerIcon.layer?.add(pulse, forKey: "boltPulse")
+        canvas.setAnimationsActive(active)
     }
 }
 
@@ -685,12 +573,13 @@ private final class DisplayLinkWeakProxy: NSObject {
 
 @MainActor
 private final class PowerFlowCanvasView: NSView {
-    private let source = PowerFlowNodeView(symbol: "powerplug.fill", accent: .systemYellow)
-    private let system = PowerFlowNodeView(symbol: "laptopcomputer", accent: .systemBlue)
-    private let battery = PowerFlowNodeView(symbol: "battery.75percent", accent: .systemGreen)
-    private let cpu = PowerFlowNodeView(symbol: "cpu", accent: .systemCyan)
-    private let gpu = PowerFlowNodeView(symbol: "display", accent: .systemIndigo)
-    private let other = PowerFlowNodeView(symbol: "ellipsis", accent: .secondaryLabelColor)
+    private let source = PowerFlowNodeView(symbol: "powerplug.fill", accent: AppleDesign.softAmber, layoutStyle: .vertical)
+    private let battery = PowerFlowNodeView(symbol: "battery.75percent", accent: AppleDesign.softGreen, layoutStyle: .stackedMedium)
+    private let system = PowerFlowNodeView(symbol: "laptopcomputer", accent: AppleDesign.softBlue, layoutStyle: .stackedMedium)
+    private let cpu = PowerFlowNodeView(symbol: "cpu", accent: AppleDesign.softCyan, layoutStyle: .compactHorizontal)
+    private let gpu = PowerFlowNodeView(symbol: "display", accent: AppleDesign.softPurple, layoutStyle: .compactHorizontal)
+    private let other = PowerFlowNodeView(symbol: "ellipsis", accent: .secondaryLabelColor, layoutStyle: .compactHorizontal)
+
     private var snapshot = PowerFlowSnapshot.placeholder
     private var displayLink: CADisplayLink?
     private var animationsAllowed = true
@@ -727,7 +616,7 @@ private final class PowerFlowCanvasView: NSView {
         guard animationsAllowed,
               let window,
               window.isVisible || window.occlusionState.contains(.visible),
-              !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else {
+              !AppleDesign.reduceMotion else {
             needsDisplay = true
             return
         }
@@ -759,10 +648,10 @@ private final class PowerFlowCanvasView: NSView {
         lastFrameTimestamp = now
         let speed: CGFloat
         switch PowerFlowRouting(snapshot: snapshot).mode {
-        case .adapterCharging: speed = 0.62
-        case .adapterWithBatteryAssist: speed = 0.54
-        case .adapterDirect: speed = 0.46
-        case .batteryOnly: speed = 0.38
+        case .adapterCharging: speed = 0.55
+        case .adapterWithBatteryAssist: speed = 0.50
+        case .adapterDirect: speed = 0.42
+        case .batteryOnly: speed = 0.36
         }
         flowPhase = (flowPhase + speed * CGFloat(dt)).truncatingRemainder(dividingBy: 1)
         needsDisplay = true
@@ -770,12 +659,13 @@ private final class PowerFlowCanvasView: NSView {
 
     override func layout() {
         super.layout()
-        source.frame = NSRect(x: 0, y: 22, width: 72, height: 88)
-        battery.frame = NSRect(x: 104, y: 74, width: 112, height: 48)
-        system.frame = NSRect(x: 104, y: 12, width: 112, height: 48)
-        cpu.frame = NSRect(x: 288, y: 92, width: 84, height: 29)
-        gpu.frame = NSRect(x: 288, y: 52, width: 84, height: 29)
-        other.frame = NSRect(x: 288, y: 12, width: 84, height: 29)
+        // 376 x 136 精确三列排布，确保中文标题与功率数字永不截断
+        source.frame = NSRect(x: 10, y: 18, width: 78, height: 100)
+        battery.frame = NSRect(x: 112, y: 74, width: 116, height: 50)
+        system.frame = NSRect(x: 112, y: 12, width: 116, height: 50)
+        cpu.frame = NSRect(x: 254, y: 94, width: 112, height: 30)
+        gpu.frame = NSRect(x: 254, y: 53, width: 112, height: 30)
+        other.frame = NSRect(x: 254, y: 12, width: 112, height: 30)
     }
 
     override func draw(_ dirtyRect: NSRect) {
@@ -787,20 +677,19 @@ private final class PowerFlowCanvasView: NSView {
         let otherPower = max(snapshot.otherWatts ?? 0, 0)
         let loadTotal = max(cpuPower + gpuPower + otherPower, 0.1)
 
-        // 场景一：外接适配器。适配器只连接它实际供电的对象；充电时另行
-        // 分一路到电池，共同供电时电池反向汇入系统。
+        // 场景一：外接适配器真实流向（充电池 / 直供系统 / 电池混合辅助）
         if routing.adapterToBatteryWatts > 0 || routing.mode == .adapterCharging {
             let visualBatteryPower = max(routing.adapterToBatteryWatts, 0.1)
             let adapterTotal = max(routing.adapterOutputWatts, 0.1)
-            let chargingPulse = 0.82 + 0.18 * sin(flowPhase * 2 * .pi)
+            let chargingPulse = 0.85 + 0.15 * sin(flowPhase * 2 * .pi)
             drawRibbon(
-                from: NSPoint(x: source.frame.maxX, y: source.frame.maxY - 32),
+                from: NSPoint(x: source.frame.maxX, y: source.frame.maxY - 28),
                 to: NSPoint(x: battery.frame.minX, y: battery.frame.midY),
-                startHalfWidth: flowHalfWidth(value: visualBatteryPower, total: adapterTotal, minimum: 2.2, maximum: 8),
-                endHalfWidth: flowHalfWidth(value: visualBatteryPower, total: adapterTotal, minimum: 2.2, maximum: 8),
-                color: NSColor.systemGreen.withAlphaComponent(0.28 * chargingPulse),
-                particleColor: NSColor.systemGreen,
-                particleCount: 4,
+                startHalfWidth: flowHalfWidth(value: visualBatteryPower, total: adapterTotal, minimum: 2.0, maximum: 5.5),
+                endHalfWidth: flowHalfWidth(value: visualBatteryPower, total: adapterTotal, minimum: 2.0, maximum: 5.5),
+                color: AppleDesign.softGreen.withAlphaComponent(0.24 * chargingPulse),
+                particleColor: AppleDesign.softGreen,
+                particleCount: 3,
                 emphasized: true
             )
         }
@@ -810,13 +699,13 @@ private final class PowerFlowCanvasView: NSView {
             let adapterTotal = max(routing.adapterOutputWatts, 0.1)
             let visualSystemPower = max(routing.adapterToSystemWatts, 0.1)
             drawRibbon(
-                from: NSPoint(x: source.frame.maxX, y: source.frame.minY + 33),
+                from: NSPoint(x: source.frame.maxX, y: source.frame.minY + 28),
                 to: NSPoint(x: system.frame.minX, y: system.frame.midY),
-                startHalfWidth: flowHalfWidth(value: visualSystemPower, total: adapterTotal, minimum: 5, maximum: 18),
-                endHalfWidth: flowHalfWidth(value: visualSystemPower, total: adapterTotal, minimum: 6, maximum: 20),
-                color: NSColor.systemYellow.withAlphaComponent(0.29),
-                particleColor: NSColor.systemYellow,
-                particleCount: routing.mode == .adapterCharging ? 4 : 3,
+                startHalfWidth: flowHalfWidth(value: visualSystemPower, total: adapterTotal, minimum: 2.5, maximum: 7.5),
+                endHalfWidth: flowHalfWidth(value: visualSystemPower, total: adapterTotal, minimum: 2.8, maximum: 8.5),
+                color: AppleDesign.softAmber.withAlphaComponent(0.24),
+                particleColor: AppleDesign.softAmber,
+                particleCount: routing.mode == .adapterCharging ? 3 : 2,
                 emphasized: routing.mode != .adapterCharging
             )
         }
@@ -824,51 +713,51 @@ private final class PowerFlowCanvasView: NSView {
             drawVerticalRibbon(
                 from: NSPoint(x: battery.frame.midX, y: battery.frame.minY),
                 to: NSPoint(x: system.frame.midX, y: system.frame.maxY),
-                halfWidth: flowHalfWidth(value: routing.batteryToSystemWatts, total: max(systemPower, 0.1), minimum: 2.2, maximum: 8),
-                color: NSColor.systemGreen.withAlphaComponent(0.25),
-                particleColor: NSColor.systemGreen,
-                particleCount: 3,
+                halfWidth: flowHalfWidth(value: routing.batteryToSystemWatts, total: max(systemPower, 0.1), minimum: 2.0, maximum: 5.5),
+                color: AppleDesign.softGreen.withAlphaComponent(0.24),
+                particleColor: AppleDesign.softGreen,
+                particleCount: 2,
                 emphasized: true
             )
         }
 
-        // 场景二：右侧三个负载必须从真正的供电起点出发。
-        // 电池独立供电时从电池直接发出；所有外接电源场景从系统节点发出。
+        // 场景二：右侧负载从真实供电起点发出（电池独供从电池发出，外接场景从系统发出）
         let outputNode = routing.mode == .batteryOnly ? battery : system
         let cpuStart = NSPoint(x: outputNode.frame.maxX, y: outputNode.frame.maxY - 12)
         let gpuStart = NSPoint(x: outputNode.frame.maxX, y: outputNode.frame.midY)
         let otherStart = NSPoint(x: outputNode.frame.maxX, y: outputNode.frame.minY + 12)
+
         if cpuPower > 0.05 {
             drawRibbon(
                 from: cpuStart,
                 to: NSPoint(x: cpu.frame.minX, y: cpu.frame.midY),
-                startHalfWidth: flowHalfWidth(value: cpuPower, total: loadTotal, minimum: 3, maximum: 11),
-                endHalfWidth: flowHalfWidth(value: cpuPower, total: loadTotal, minimum: 3, maximum: 8),
-                color: NSColor.systemCyan.withAlphaComponent(0.21),
-                particleColor: NSColor.systemCyan,
-                particleCount: 3
+                startHalfWidth: flowHalfWidth(value: cpuPower, total: loadTotal, minimum: 1.8, maximum: 6.0),
+                endHalfWidth: flowHalfWidth(value: cpuPower, total: loadTotal, minimum: 1.8, maximum: 4.8),
+                color: AppleDesign.softCyan.withAlphaComponent(0.22),
+                particleColor: AppleDesign.softCyan,
+                particleCount: 2
             )
         }
         if gpuPower > 0.05 {
             drawRibbon(
                 from: gpuStart,
                 to: NSPoint(x: gpu.frame.minX, y: gpu.frame.midY),
-                startHalfWidth: flowHalfWidth(value: gpuPower, total: loadTotal, minimum: 3, maximum: 11),
-                endHalfWidth: flowHalfWidth(value: gpuPower, total: loadTotal, minimum: 3, maximum: 8),
-                color: NSColor.systemIndigo.withAlphaComponent(0.19),
-                particleColor: NSColor.systemIndigo,
-                particleCount: 3
+                startHalfWidth: flowHalfWidth(value: gpuPower, total: loadTotal, minimum: 1.8, maximum: 6.0),
+                endHalfWidth: flowHalfWidth(value: gpuPower, total: loadTotal, minimum: 1.8, maximum: 4.8),
+                color: AppleDesign.softPurple.withAlphaComponent(0.20),
+                particleColor: AppleDesign.softPurple,
+                particleCount: 2
             )
         }
         if otherPower > 0.05 {
             drawRibbon(
                 from: otherStart,
                 to: NSPoint(x: other.frame.minX, y: other.frame.midY),
-                startHalfWidth: flowHalfWidth(value: otherPower, total: loadTotal, minimum: 3, maximum: 11),
-                endHalfWidth: flowHalfWidth(value: otherPower, total: loadTotal, minimum: 3, maximum: 8),
-                color: NSColor.systemGreen.withAlphaComponent(0.18),
-                particleColor: NSColor.systemGreen,
-                particleCount: 3
+                startHalfWidth: flowHalfWidth(value: otherPower, total: loadTotal, minimum: 1.8, maximum: 6.0),
+                endHalfWidth: flowHalfWidth(value: otherPower, total: loadTotal, minimum: 1.8, maximum: 4.8),
+                color: AppleDesign.softBlue.withAlphaComponent(0.18),
+                particleColor: AppleDesign.softBlue,
+                particleCount: 2
             )
         }
     }
@@ -888,18 +777,14 @@ private final class PowerFlowCanvasView: NSView {
             width: halfWidth * 2,
             height: abs(end.y - start.y)
         )
-        let path = NSBezierPath(
-            roundedRect: rect,
-            xRadius: halfWidth,
-            yRadius: halfWidth
-        )
+        let path = NSBezierPath(roundedRect: rect, xRadius: halfWidth, yRadius: halfWidth)
         color.setFill()
         path.fill()
-        NSColor.labelColor.withAlphaComponent(emphasized ? 0.22 : 0.12).setStroke()
-        path.lineWidth = emphasized ? 0.9 : 0.7
+        particleColor.withAlphaComponent(emphasized ? 0.35 : 0.22).setStroke()
+        path.lineWidth = 0.65
         path.stroke()
 
-        let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        let reduceMotion = AppleDesign.reduceMotion
         let count = reduceMotion ? 1 : max(particleCount, 1)
         for index in 0..<count {
             let progress = reduceMotion
@@ -907,17 +792,9 @@ private final class PowerFlowCanvasView: NSView {
                 : PowerFlowGeometry.particleOffset(phase: flowPhase, index: index, count: count)
             let opacity = PowerFlowGeometry.particleOpacity(progress: progress)
             guard opacity > 0.04 else { continue }
-            let t = 0.08 + 0.84 * progress
-            let point = NSPoint(
-                x: start.x,
-                y: start.y + (end.y - start.y) * t
-            )
-            drawParticle(
-                at: point,
-                opacity: opacity,
-                color: particleColor,
-                emphasized: emphasized
-            )
+            let t = 0.12 + 0.76 * progress
+            let point = NSPoint(x: start.x, y: start.y + (end.y - start.y) * t)
+            drawParticle(at: point, opacity: opacity, color: particleColor, emphasized: emphasized)
         }
     }
 
@@ -954,15 +831,15 @@ private final class PowerFlowCanvasView: NSView {
         path.close()
         color.setFill()
         path.fill()
-        NSColor.labelColor.withAlphaComponent(emphasized ? 0.22 : 0.12).setStroke()
-        path.lineWidth = emphasized ? 0.9 : 0.7
+        particleColor.withAlphaComponent(emphasized ? 0.34 : 0.22).setStroke()
+        path.lineWidth = 0.65
         path.stroke()
 
         let control1 = CGPoint(x: controlX, y: start.y)
         let control2 = CGPoint(x: controlX, y: end.y)
         let startPoint = CGPoint(x: start.x, y: start.y)
         let endPoint = CGPoint(x: end.x, y: end.y)
-        let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        let reduceMotion = AppleDesign.reduceMotion
         let count = reduceMotion ? 1 : max(particleCount, 1)
         for index in 0..<count {
             let progress = reduceMotion
@@ -970,7 +847,7 @@ private final class PowerFlowCanvasView: NSView {
                 : PowerFlowGeometry.particleOffset(phase: flowPhase, index: index, count: count)
             let opacity = PowerFlowGeometry.particleOpacity(progress: progress)
             guard opacity > 0.04 else { continue }
-            let t = 0.08 + 0.84 * progress
+            let t = 0.1 + 0.8 * progress
             let point = PowerFlowGeometry.cubicPoint(
                 t: t,
                 start: startPoint,
@@ -978,12 +855,7 @@ private final class PowerFlowCanvasView: NSView {
                 control2: control2,
                 end: endPoint
             )
-            drawParticle(
-                at: point,
-                opacity: opacity,
-                color: particleColor,
-                emphasized: emphasized
-            )
+            drawParticle(at: point, opacity: opacity, color: particleColor, emphasized: emphasized)
         }
     }
 
@@ -993,16 +865,16 @@ private final class PowerFlowCanvasView: NSView {
         color: NSColor,
         emphasized: Bool
     ) {
-        let radius: CGFloat = (emphasized ? 3.1 : 2.4) + 1.1 * opacity
+        let radius: CGFloat = (emphasized ? 2.4 : 1.9) + 0.7 * opacity
         let glow = NSBezierPath(
             ovalIn: NSRect(
-                x: point.x - radius * 2.1,
-                y: point.y - radius * 2.1,
-                width: radius * 4.2,
-                height: radius * 4.2
+                x: point.x - radius * 2.0,
+                y: point.y - radius * 2.0,
+                width: radius * 4.0,
+                height: radius * 4.0
             )
         )
-        color.withAlphaComponent(0.16 * opacity).setFill()
+        color.withAlphaComponent(0.18 * opacity).setFill()
         glow.fill()
         let core = NSBezierPath(
             ovalIn: NSRect(
@@ -1012,7 +884,8 @@ private final class PowerFlowCanvasView: NSView {
                 height: radius * 2
             )
         )
-        NSColor.white.withAlphaComponent((emphasized ? 0.78 : 0.58) * opacity).setFill()
+        let coreTint: NSColor = AppleDesign.isDark(in: self) ? .white : color
+        coreTint.withAlphaComponent((emphasized ? 0.82 : 0.65) * opacity).setFill()
         core.fill()
     }
 
@@ -1028,10 +901,11 @@ private final class PowerFlowCanvasView: NSView {
             actualInput = nil
         }
         source.update(
-            title: snapshot.externalConnected ? "适配器" : "适配器未连接",
+            title: snapshot.externalConnected ? "适配器" : "未连接",
             value: snapshot.externalConnected ? watts(actualInput) : "--"
         )
         system.update(title: "系统负载", value: watts(routing.systemLoadWatts))
+
         let batteryValue: String
         switch routing.mode {
         case .adapterCharging:
@@ -1051,6 +925,7 @@ private final class PowerFlowCanvasView: NSView {
         cpu.update(title: "CPU", value: watts(snapshot.cpuWatts))
         gpu.update(title: "GPU", value: watts(snapshot.gpuWatts))
         other.update(title: "其他", value: watts(snapshot.otherWatts))
+
         source.setChargingPulse(animationsAllowed && snapshot.externalConnected && routing.adapterOutputWatts > 0)
         battery.setChargingPulse(
             animationsAllowed && (routing.mode == .adapterCharging ||
@@ -1063,6 +938,7 @@ private final class PowerFlowCanvasView: NSView {
         cpu.setActive(powerIsAvailable(snapshot.cpuWatts))
         gpu.setActive(powerIsAvailable(snapshot.gpuWatts))
         other.setActive(powerIsAvailable(snapshot.otherWatts))
+
         if animationsAllowed && displayLink == nil && window?.isVisible == true {
             syncAnimationState()
         }
@@ -1081,37 +957,60 @@ private final class PowerFlowCanvasView: NSView {
 
 @MainActor
 private final class PowerFlowNodeView: NSView {
+    enum LayoutStyle {
+        case vertical
+        case stackedMedium
+        case compactHorizontal
+    }
+
     private let icon = NSImageView()
     private let titleLabel = NSTextField(labelWithString: "")
     private let valueLabel = NSTextField(labelWithString: "")
     private let accent: NSColor
+    private let layoutStyle: LayoutStyle
     private var pulsing = false
     private var active = true
 
-    init(symbol: String, accent: NSColor) {
+    init(symbol: String, accent: NSColor, layoutStyle: LayoutStyle) {
         self.accent = accent
+        self.layoutStyle = layoutStyle
         super.init(frame: .zero)
         wantsLayer = true
-        layer?.cornerRadius = 13
+        layer?.cornerRadius = 10
         layer?.cornerCurve = .continuous
-        layer?.borderWidth = 0.75
-        applyMenuChrome()
-        layer?.shadowColor = NSColor.black.cgColor
-        layer?.shadowOpacity = 0
-        layer?.shadowRadius = 0
-        layer?.shadowOffset = .zero
+        layer?.borderWidth = 0.5
+        applyAppearance()
 
         icon.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)
         icon.contentTintColor = accent
-        icon.symbolConfiguration = .init(pointSize: 13, weight: .medium)
+        icon.symbolConfiguration = .init(
+            pointSize: layoutStyle == .vertical ? 14 : (layoutStyle == .stackedMedium ? 11.5 : 11),
+            weight: .medium
+        )
         icon.alignment = .center
 
-        titleLabel.font = .systemFont(ofSize: 8.5, weight: .medium)
-        titleLabel.textColor = PowerPalette.tertiary
-        titleLabel.alignment = .center
-        valueLabel.font = .monospacedDigitSystemFont(ofSize: 10.5, weight: .semibold)
-        valueLabel.textColor = PowerPalette.primary
-        valueLabel.alignment = .center
+        titleLabel.font = .systemFont(ofSize: layoutStyle == .stackedMedium ? 10 : 9.5, weight: .medium)
+        titleLabel.textColor = .secondaryLabelColor
+        titleLabel.lineBreakMode = .byTruncatingTail
+
+        valueLabel.font = .monospacedDigitSystemFont(
+            ofSize: layoutStyle == .compactHorizontal ? 10.5 : 12,
+            weight: .semibold
+        )
+        valueLabel.textColor = .labelColor
+        valueLabel.lineBreakMode = .byTruncatingTail
+
+        switch layoutStyle {
+        case .vertical:
+            titleLabel.alignment = .center
+            valueLabel.alignment = .center
+        case .stackedMedium:
+            titleLabel.alignment = .left
+            valueLabel.alignment = .left
+        case .compactHorizontal:
+            titleLabel.alignment = .left
+            valueLabel.alignment = .right
+        }
 
         addSubview(icon)
         addSubview(titleLabel)
@@ -1122,26 +1021,32 @@ private final class PowerFlowNodeView: NSView {
 
     override func viewDidChangeEffectiveAppearance() {
         super.viewDidChangeEffectiveAppearance()
-        applyMenuChrome()
+        applyAppearance()
     }
 
-    private func applyMenuChrome() {
-        layer?.backgroundColor = PowerPalette.cg(PowerPalette.surface, in: self)
-        layer?.borderColor = PowerPalette.cg(PowerPalette.border, in: self)
-        alphaValue = active ? 1 : 0.34
+    private func applyAppearance() {
+        layer?.backgroundColor = AppleDesign.subtleTileFill(in: self)
+        layer?.borderColor = AppleDesign.cardHairlineBorder(in: self)
+        alphaValue = active ? 1 : 0.36
     }
 
     override func layout() {
         super.layout()
-        let compact = bounds.height < 56
-        if compact {
-            icon.frame = NSRect(x: 7, y: (bounds.height - 14) / 2, width: 14, height: 14)
-            titleLabel.frame = NSRect(x: 24, y: bounds.midY - 2, width: 27, height: 11)
-            valueLabel.frame = NSRect(x: 49, y: bounds.midY - 4, width: bounds.width - 54, height: 13)
-        } else {
-            icon.frame = NSRect(x: (bounds.width - 22) / 2, y: bounds.height - 29, width: 22, height: 20)
-            titleLabel.frame = NSRect(x: 5, y: 22, width: bounds.width - 10, height: 12)
-            valueLabel.frame = NSRect(x: 4, y: 7, width: bounds.width - 8, height: 15)
+        switch layoutStyle {
+        case .vertical:
+            icon.frame = NSRect(x: (bounds.width - 20) / 2, y: bounds.height - 34, width: 20, height: 20)
+            titleLabel.frame = NSRect(x: 4, y: 34, width: bounds.width - 8, height: 14)
+            valueLabel.frame = NSRect(x: 4, y: 14, width: bounds.width - 8, height: 17)
+        case .stackedMedium:
+            // Top row: icon + title; Bottom row: crisp monospaced value (zero truncation!)
+            icon.frame = NSRect(x: 10, y: bounds.height - 21, width: 14, height: 14)
+            titleLabel.frame = NSRect(x: 28, y: bounds.height - 21, width: bounds.width - 36, height: 14)
+            valueLabel.frame = NSRect(x: 10, y: 7, width: bounds.width - 20, height: 18)
+        case .compactHorizontal:
+            // Icon + short title + generous right-aligned value (fits "100.0 W")
+            icon.frame = NSRect(x: 8, y: (bounds.height - 14) / 2, width: 14, height: 14)
+            titleLabel.frame = NSRect(x: 25, y: (bounds.height - 13) / 2, width: 30, height: 13)
+            valueLabel.frame = NSRect(x: 54, y: (bounds.height - 15) / 2, width: bounds.width - 62, height: 15)
         }
     }
 
@@ -1153,7 +1058,7 @@ private final class PowerFlowNodeView: NSView {
     }
 
     func setChargingPulse(_ enabled: Bool) {
-        let shouldPulse = enabled && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        let shouldPulse = enabled && !AppleDesign.reduceMotion
         guard shouldPulse != pulsing else { return }
         pulsing = shouldPulse
         layer?.removeAnimation(forKey: "chargePulse")
@@ -1164,11 +1069,11 @@ private final class PowerFlowNodeView: NSView {
         }
         layer?.shadowColor = accent.cgColor
         layer?.shadowOffset = .zero
-        layer?.shadowRadius = 10
+        layer?.shadowRadius = 8
         let anim = CABasicAnimation(keyPath: "shadowOpacity")
-        anim.fromValue = 0.12
-        anim.toValue = 0.48
-        anim.duration = 1.05
+        anim.fromValue = 0.08
+        anim.toValue = 0.32
+        anim.duration = 1.15
         anim.autoreverses = true
         anim.repeatCount = .infinity
         anim.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
@@ -1178,12 +1083,14 @@ private final class PowerFlowNodeView: NSView {
     func setActive(_ enabled: Bool) {
         guard active != enabled else { return }
         active = enabled
-        alphaValue = enabled ? 1 : 0.34
+        alphaValue = enabled ? 1 : 0.36
         if !enabled {
             setChargingPulse(false)
         }
     }
 }
+
+// MARK: - Power Details Inset Grouped Card
 
 @MainActor
 private final class PowerDetailsCardView: LiquidGlassCardView {
@@ -1196,15 +1103,21 @@ private final class PowerDetailsCardView: LiquidGlassCardView {
 
     override init(frame: NSRect) {
         super.init(frame: frame)
+        allowsHoverHighlight = false
 
-        let firstSeparator = separator()
-        let secondSeparator = separator()
-        let stack = NSStackView(views: [temperature, fullTime, health, firstSeparator, systemPower, lowPower, secondSeparator, adapter])
+        let rows: [NSView] = [temperature, fullTime, health, systemPower, lowPower, adapter]
+        let stack = FullWidthStackView()
         stack.orientation = .vertical
-        stack.alignment = .width
+        stack.alignment = .leading
         stack.spacing = 0
-        stack.edgeInsets = NSEdgeInsets(top: 9, left: 14, bottom: 9, right: 14)
+        stack.edgeInsets = NSEdgeInsets(top: 4, left: 0, bottom: 4, right: 0)
         stack.translatesAutoresizingMaskIntoConstraints = false
+        for (idx, row) in rows.enumerated() {
+            if idx > 0 {
+                stack.addArrangedSubview(AppleHairlineSeparatorView(leadingInset: 38, trailingInset: 14))
+            }
+            stack.addArrangedSubview(row)
+        }
         addSubview(stack)
 
         NSLayoutConstraint.activate([
@@ -1283,15 +1196,6 @@ private final class PowerDetailsCardView: LiquidGlassCardView {
     private func watts(_ value: Double?) -> String {
         value.map { String(format: "%.1f W", $0) } ?? "--"
     }
-
-    private func separator() -> NSBox {
-        let box = NSBox()
-        box.boxType = .custom
-        box.borderWidth = 0
-        box.fillColor = NSColor.separatorColor.withAlphaComponent(0.45)
-        box.heightAnchor.constraint(equalToConstant: 1).isActive = true
-        return box
-    }
 }
 
 @MainActor
@@ -1310,34 +1214,36 @@ private final class PowerDetailRow: NSView {
 
     init(symbol: String, title: String) {
         super.init(frame: .zero)
-        heightAnchor.constraint(equalToConstant: 27).isActive = true
+        translatesAutoresizingMaskIntoConstraints = false
+        heightAnchor.constraint(equalToConstant: 25).isActive = true
 
         icon.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)
-        icon.contentTintColor = PowerPalette.secondary
-        icon.symbolConfiguration = .init(pointSize: 11, weight: .medium)
+        icon.contentTintColor = .secondaryLabelColor
+        icon.symbolConfiguration = .init(pointSize: 11.5, weight: .medium)
         icon.translatesAutoresizingMaskIntoConstraints = false
 
         titleLabel.stringValue = title
-        titleLabel.font = .systemFont(ofSize: 11, weight: .medium)
-        titleLabel.textColor = PowerPalette.secondary
+        titleLabel.font = .systemFont(ofSize: 11.5, weight: .medium)
+        titleLabel.textColor = .secondaryLabelColor
         titleLabel.translatesAutoresizingMaskIntoConstraints = false
 
-        valueLabel.font = .monospacedDigitSystemFont(ofSize: 11.5, weight: .semibold)
-        valueLabel.textColor = PowerPalette.primary
+        valueLabel.font = .monospacedDigitSystemFont(ofSize: 11.5, weight: .medium)
+        valueLabel.textColor = .labelColor
         valueLabel.alignment = .right
+        valueLabel.lineBreakMode = .byTruncatingTail
         valueLabel.translatesAutoresizingMaskIntoConstraints = false
 
         addSubview(icon)
         addSubview(titleLabel)
         addSubview(valueLabel)
         NSLayoutConstraint.activate([
-            icon.leadingAnchor.constraint(equalTo: leadingAnchor),
+            icon.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 14),
             icon.centerYAnchor.constraint(equalTo: centerYAnchor),
-            icon.widthAnchor.constraint(equalToConstant: 16),
-            icon.heightAnchor.constraint(equalToConstant: 16),
-            titleLabel.leadingAnchor.constraint(equalTo: icon.trailingAnchor, constant: 8),
+            icon.widthAnchor.constraint(equalToConstant: 15),
+            icon.heightAnchor.constraint(equalToConstant: 15),
+            titleLabel.leadingAnchor.constraint(equalTo: icon.trailingAnchor, constant: 9),
             titleLabel.centerYAnchor.constraint(equalTo: centerYAnchor),
-            valueLabel.trailingAnchor.constraint(equalTo: trailingAnchor),
+            valueLabel.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -14),
             valueLabel.centerYAnchor.constraint(equalTo: centerYAnchor),
             valueLabel.leadingAnchor.constraint(greaterThanOrEqualTo: titleLabel.trailingAnchor, constant: 8)
         ])

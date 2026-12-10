@@ -67,6 +67,14 @@ enum AppDiagnostics {
         let appsMonitor = RunningAppsMonitor()
         let apps = appsMonitor.sample(appsMonitor.candidates())
         record("running_apps", apps.isEmpty ? "unavailable" : "passed", "读取到 \(apps.count) 个应用，未退出任何进程")
+        let processes = await SystemProcessMonitor.snapshot()
+        record("system_processes", processes.isEmpty ? "unavailable" : "passed", "读取到 \(processes.count) 个活跃进程（区分应用与后台），未结束任何进程")
+        let fdaStatus = FullDiskAccessManager.checkStatus()
+        record("full_disk_access", fdaStatus.isGranted ? "passed" : "unavailable", fdaStatus.isGranted ? "已获得完全磁盘访问权限" : "未获得完全磁盘访问权限，已跳过受限用户目录")
+        let auxStats = await Task.detached(priority: .utility) {
+            StorageCleanupService.computeAuxDiskStats(skipProtectedUserFolders: !fdaStatus.isGranted)
+        }.value
+        record("cleanup_aux_stats", auxStats.totalBytes > 0 ? "passed" : "failed", "卷容量与 Xcode DerivedData 体积已只读检查，未删除任何文件")
         let ports = await Task.detached(priority: .utility) { ListeningPortScanner.scan() }.value
         record("listening_ports", ports.isEmpty ? "unavailable" : "passed", "读取到 \(ports.count) 条监听记录，未发送终止信号")
         let audio = CoreAudioDeviceManager.shared.snapshot()

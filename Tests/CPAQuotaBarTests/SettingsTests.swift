@@ -6,23 +6,6 @@ import Testing
 @Suite(.serialized)
 @MainActor
 struct SettingsTests {
-    @Test func serverPagesExpandInsideThePopoverAndLocalPagesRestoreTheirSize() async throws {
-        _ = NSApplication.shared
-        let controller = QuotaPopoverViewController()
-        controller.showMagpiePage(.routing)
-        let routingSize = controller.preferredContentSize
-        let available = try #require(NSScreen.main).visibleFrame.size
-        #expect(routingSize.width > 400)
-        #expect(routingSize.width <= available.width - 16)
-        #expect(routingSize.height <= available.height - 16)
-        controller.showMagpiePage(.usage)
-        #expect(controller.preferredContentSize == routingSize)
-        controller.showSystemStatusPage()
-        try await Task.sleep(for: .milliseconds(100))
-        #expect(controller.preferredContentSize.width == 400)
-        #expect(controller.preferredContentSize.height <= 600)
-    }
-
     private func controls(_ view: NSView) -> [NSView] {
         [view] + view.subviews.flatMap(controls)
     }
@@ -90,7 +73,7 @@ struct SettingsTests {
         defaults.set("invalid", forKey: "dashboardPageOrder")
         controller.prepareForPresentation()
         #expect(popup.selectedItem?.representedObject as? String == "default")
-        for title in ["状态", "运行", "电源", "清理", "屏幕", "工具", "路由", "用量"] {
+        for title in ["状态", "运行", "电源", "清理", "屏幕", "工具"] {
             let toggle = try #require(controls(controller.view).first { $0.identifier?.rawValue == "settings.\(title)" } as? NSSwitch)
             #expect(toggle.accessibilityLabel() == title)
             toggle.performClick(nil)
@@ -161,5 +144,48 @@ struct SettingsTests {
                 }
             }
         }
+    }
+
+    @Test func generalPaneDisplaysFullDiskAccessControlsAndRefreshesStatus() throws {
+        _ = NSApplication.shared
+        let name = "SettingsTests-\(UUID())"
+        let defaults = UserDefaults(suiteName: name)!
+        defer { defaults.removePersistentDomain(forName: name) }
+        var currentStatus: FullDiskAccessStatus = .notGranted
+        let controller = AppSettingsViewController(
+            defaults: defaults,
+            loginStatus: { .notRegistered },
+            applyLogin: { _ in },
+            fdaStatusProvider: { currentStatus }
+        )
+        controller.prepareForPresentation()
+
+        let authorizeButton = try #require(
+            controls(controller.view).first { $0.identifier?.rawValue == "settings.完全磁盘访问权限" } as? NSButton
+        )
+        let revealButton = try #require(
+            controls(controller.view).first { $0.identifier?.rawValue == "settings.在访达中定位应用" } as? NSButton
+        )
+        #expect(authorizeButton.title == "一键授权全部目录")
+        #expect(revealButton.title == "定位应用")
+
+        let labelsBefore = controls(controller.view).compactMap { ($0 as? NSTextField)?.stringValue }
+        #expect(labelsBefore.contains { $0.contains("当前状态：未授权") })
+
+        currentStatus = .granted
+        controller.refreshFullDiskAccessStatus()
+        let labelsAfter = controls(controller.view).compactMap { ($0 as? NSTextField)?.stringValue }
+        #expect(labelsAfter.contains { $0.contains("当前状态：已授权") })
+    }
+
+    @Test func popoverNavigationOnlyExposesSixLocalPagesWithoutMagpie() throws {
+        _ = NSApplication.shared
+        let controller = QuotaPopoverViewController()
+        controller.loadViewIfNeeded()
+        let seg = try #require(controls(controller.view).compactMap { $0 as? NSSegmentedControl }.first)
+        let labels = (0..<seg.segmentCount).compactMap { seg.label(forSegment: $0) }
+        #expect(labels == ["状态", "运行", "电源", "清理", "屏幕", "工具"])
+        #expect(!labels.contains("路由"))
+        #expect(!labels.contains("用量"))
     }
 }

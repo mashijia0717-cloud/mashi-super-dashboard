@@ -8,6 +8,7 @@ struct DashboardLayoutTests {
     @Test func dashboardCardsFillTheAvailableWidth() throws {
         let pages: [NSView] = [
             MemoryCleanupDashboardView(frame: .zero),
+            UnifiedDiskCleanupView(frame: .zero),
             DisplayConsoleDashboardView(frame: .zero),
             QuickToolboxDashboardView(frame: .zero)
         ]
@@ -53,5 +54,17 @@ struct DashboardLayoutTests {
         stack.addArrangedSubview(row)
         stack.layoutSubtreeIfNeeded()
         #expect(abs(row.alignmentRect(forFrame: row.frame).width - 352) < 1)
+    }
+
+    @Test func overlayScrollViewNeverReservesLegacyScrollbarGutter() {
+        let scroll = OverlayScrollView(frame: NSRect(x: 0, y: 0, width: 400, height: 300))
+        scroll.hasVerticalScroller = true
+        scroll.autohidesScrollers = true
+        scroll.scrollerStyle = .legacy
+        let doc = NSView(frame: NSRect(x: 0, y: 0, width: 400, height: 1200))
+        scroll.documentView = doc
+        scroll.tile()
+        #expect(scroll.scrollerStyle == .overlay)
+        #expect(abs(scroll.contentView.frame.width - 400) < 0.5)
     }
 }

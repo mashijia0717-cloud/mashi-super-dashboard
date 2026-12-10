@@ -6,60 +6,20 @@ import Foundation
 @MainActor
 private enum Tokens {
     static let popoverSize = NSSize(width: 400, height: 600)
-    static let padding: CGFloat = 12
-    static let spacing: CGFloat = 6
-    static let headerHeight: CGFloat = 54
-    static let footerHeight: CGFloat = 56
-    static let radius: CGFloat = 10
-    static let panelRadius: CGFloat = 12
+    static let padding: CGFloat = AppleDesign.horizontalPadding
+    static let spacing: CGFloat = 8
+    static let headerHeight: CGFloat = 50
+    static let footerHeight: CGFloat = 52
+    static let radius: CGFloat = AppleDesign.cardCornerRadius
+    static let panelRadius: CGFloat = AppleDesign.panelCornerRadius
     static let cardWidth = popoverSize.width - (padding * 2)
 
-    static var reduceMotion: Bool { NSWorkspace.shared.accessibilityDisplayShouldReduceMotion }
-    static var reduceTransparency: Bool { NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency }
-    static var increaseContrast: Bool { NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast }
-
-    static func menuRowFill(in view: NSView) -> CGColor {
-        cgColor(.labelColor.withAlphaComponent(0.028), in: view)
-    }
-
-    static func menuRowFillHover(in view: NSView) -> CGColor {
-        cgColor(.labelColor.withAlphaComponent(0.07), in: view)
-    }
-
-    static func menuRowBorder(in view: NSView) -> CGColor {
-        cgColor(.labelColor.withAlphaComponent(0.05), in: view)
-    }
+    static var reduceMotion: Bool { AppleDesign.reduceMotion }
+    static var reduceTransparency: Bool { AppleDesign.reduceTransparency }
+    static var increaseContrast: Bool { AppleDesign.increaseContrast }
 
     static func cgColor(_ color: NSColor, in view: NSView) -> CGColor {
-        var result: CGColor = color.cgColor
-        view.effectiveAppearance.performAsCurrentDrawingAppearance {
-            result = color.cgColor
-        }
-        return result
-    }
-
-    static var cardBorder: NSColor {
-        NSColor.separatorColor.withAlphaComponent(increaseContrast ? 0.85 : 0.35)
-    }
-
-    static func statusColor(remaining: Double?) -> NSColor {
-        guard let r = remaining else { return .secondaryLabelColor }
-        if r <= 0.2 { return .systemRed }
-        if r <= 0.6 { return .systemOrange }
-        return .systemGreen
-    }
-
-    static func applyMenuButtonStyle(_ button: NSButton) {
-        button.isBordered = true
-        if #available(macOS 26.0, *) {
-            button.bezelStyle = .glass
-        } else {
-            button.bezelStyle = .flexiblePush
-        }
-        button.contentTintColor = .labelColor
-        button.wantsLayer = true
-        button.layer?.backgroundColor = nil
-        button.layer?.borderWidth = 0
+        AppleDesign.cgColor(color, in: view)
     }
 }
 
@@ -88,7 +48,7 @@ final class BlueThemeBackdropView: NSVisualEffectView {
     }
 
     func applyTheme() {
-        material = .menu
+        material = .popover
         layer?.borderWidth = 0
         layer?.borderColor = nil
     }
@@ -150,16 +110,17 @@ enum MenuGlassHost {
 
 // MARK: - Menu-row card
 
-/// 菜单式行卡片：落在整块雾面之上，不再叠一层玻璃。
+/// Apple 极简卡片容器：柔和半透明材质 + 0.5pt 发丝级边界，按需启用 hover 高亮。
 @MainActor
 class LiquidGlassCardView: NSView {
+    var allowsHoverHighlight: Bool = false
     private var hoverTrackingArea: NSTrackingArea?
     private var isHovered = false
 
     override init(frame: NSRect) {
         super.init(frame: frame)
         wantsLayer = true
-        layer?.cornerRadius = Tokens.radius
+        layer?.cornerRadius = AppleDesign.cardCornerRadius
         layer?.cornerCurve = .continuous
         layer?.borderWidth = 0.5
         applyGlassAccessibility()
@@ -177,13 +138,14 @@ class LiquidGlassCardView: NSView {
     func applyGlassAccessibility() {
         if Tokens.reduceTransparency {
             layer?.backgroundColor = Tokens.cgColor(.controlBackgroundColor, in: self)
-            layer?.borderWidth = Tokens.increaseContrast ? 2 : 1
+            layer?.borderWidth = Tokens.increaseContrast ? 1.5 : 0.5
             layer?.borderColor = Tokens.cgColor(.separatorColor, in: self)
             return
         }
-        layer?.backgroundColor = isHovered ? Tokens.menuRowFillHover(in: self) : Tokens.menuRowFill(in: self)
-        layer?.borderColor = Tokens.menuRowBorder(in: self)
-        layer?.borderWidth = Tokens.increaseContrast ? 1.5 : 0.5
+        let showHover = allowsHoverHighlight && isHovered
+        layer?.backgroundColor = AppleDesign.cardFill(in: self, hovered: showHover)
+        layer?.borderColor = AppleDesign.cardHairlineBorder(in: self)
+        layer?.borderWidth = Tokens.increaseContrast ? 1.0 : 0.5
         layer?.shadowOpacity = 0
     }
 
@@ -201,6 +163,7 @@ class LiquidGlassCardView: NSView {
 
     override func mouseEntered(with event: NSEvent) {
         super.mouseEntered(with: event)
+        guard allowsHoverHighlight else { return }
         isHovered = true
         guard !Tokens.reduceMotion else {
             applyGlassAccessibility()
@@ -214,6 +177,7 @@ class LiquidGlassCardView: NSView {
 
     override func mouseExited(with event: NSEvent) {
         super.mouseExited(with: event)
+        guard allowsHoverHighlight || isHovered else { return }
         isHovered = false
         guard !Tokens.reduceMotion else {
             applyGlassAccessibility()
@@ -426,13 +390,10 @@ final class MenuController: NSObject {
         contentController.showDiskCleanupPage()
     }
 
-    func showMagpiePage(_ page: MagpieServerPage) {
-        contentController.showMagpiePage(page)
-        showPopover()
+    func showCleanupPage(_ mode: CleanupPageMode) {
+        contentController.showCleanupPage(mode)
     }
 
-    @objc private func openMagpieRouting() { showMagpiePage(.routing) }
-    @objc private func openMagpieUsage() { showMagpiePage(.usage) }
     @objc private func openDisplayConsoleFromMenu() {
         contentController.showDisplayConsolePage()
         showPopover()
@@ -572,10 +533,6 @@ final class MenuController: NSObject {
             action: #selector(openDisplayConsoleFromMenu))
         addStatusMenuItem(menu, title: "内存透视与清理", symbol: "memorychip",
             action: #selector(openMemoryCleanupFromMenu))
-        addStatusMenuItem(menu, title: "模型路由 · 服务器", symbol: "arrow.triangle.branch",
-            action: #selector(openMagpieRouting))
-        addStatusMenuItem(menu, title: "用量概览 · 服务器", symbol: "chart.bar.xaxis",
-            action: #selector(openMagpieUsage))
         menu.addItem(.separator())
 
         addStatusMenuItem(
@@ -731,6 +688,33 @@ final class FlippedDocumentView: NSView {
     override var isFlipped: Bool { true }
 }
 
+/// 强制使用浮层滚动条（Overlay），杜绝外接鼠标或系统偏好“始终显示滚动条”时
+/// 在右侧切出 15-17pt 传统滚动条槽导致卡片与控件右边缘被裁切的问题。
+@MainActor
+final class OverlayScrollView: NSScrollView {
+    override var scrollerStyle: NSScroller.Style {
+        get { .overlay }
+        set {
+            if super.scrollerStyle != .overlay {
+                super.scrollerStyle = .overlay
+            }
+        }
+    }
+
+    override func tile() {
+        if super.scrollerStyle != .overlay {
+            super.scrollerStyle = .overlay
+        }
+        if verticalScroller?.scrollerStyle != .overlay {
+            verticalScroller?.scrollerStyle = .overlay
+        }
+        super.tile()
+        if contentView.frame != bounds {
+            contentView.frame = bounds
+        }
+    }
+}
+
 @MainActor
 final class QuotaPopoverViewController: NSViewController {
     var onSettings: (() -> Void)?
@@ -740,18 +724,18 @@ final class QuotaPopoverViewController: NSViewController {
     weak var keepAwakeController: KeepAwakeController?
     weak var screenCleanController: ScreenCleanModeController?
 
-    private let magpieDashboard = MagpieDashboardController()
     private var viewWidthConstraint: NSLayoutConstraint?
-    private var isServerPage: Bool { selectedPage == 5 || selectedPage == 6 }
+    private var fullDiskAccessStatus: FullDiskAccessStatus = FullDiskAccessManager.checkStatus()
+    private var appActiveObserver: NSObjectProtocol?
 
     private let rootStack = NSStackView()
-    private let scrollView = NSScrollView()
+    private let scrollView = OverlayScrollView()
     private let accountStack = NSStackView()
-    private let refreshButton = NSButton()
+    private let refreshButton = MinimalPillButton(title: "", symbol: "ellipsis", style: .icon)
     private let refreshSpin = NSProgressIndicator()
     private let headerTitleLabel = NSTextField(labelWithString: "系统状态")
     private let updatedLabel = NSTextField(labelWithString: "尚未刷新")
-    private let pageControl = NSSegmentedControl(labels: ["状态", "运行", "电源", "清理"], trackingMode: .selectOne, target: nil, action: nil)
+    private let pageControl = AppleSegmentedControl(labels: ["状态", "运行", "电源", "清理"], style: .header)
     private var pageControlWidthConstraint: NSLayoutConstraint?
     private(set) var selectedPage = 1
     private var segmentPages = [1, 2, 3, 4, 8, 7]
@@ -759,10 +743,14 @@ final class QuotaPopoverViewController: NSViewController {
     private let runningAppsMonitor = RunningAppsMonitor()
     private var systemSamplingTask: Task<Void, Never>?
     private var appsSamplingTask: Task<Void, Never>?
+    private var processSamplingTask: Task<Void, Never>?
     private var memoryCleanupSamplingTask: Task<Void, Never>?
     private var memorySampleTask: Task<Void, Never>?
     private var portScanTask: Task<Void, Never>?
     private var runningApps: [RunningApp] = []
+    private var systemProcesses: [SystemProcessEntry] = []
+    private var processSortOrder: ProcessSortOrder = .cpu
+    private var processKindFilter: ProcessKindFilter = .all
     private var listeningPorts: [ListeningPortItem] = []
     private var portTargets: [String: ListeningPortProcessController.Target] = [:]
     private var portTerminationTask: Task<Void, Never>?
@@ -773,11 +761,16 @@ final class QuotaPopoverViewController: NSViewController {
     var editingMenuExtras: Bool { selectedPage == 2 && runningSubmode == .menuBar && menuExtraManager?.busy == true }
     private var menuExtraView: MenuExtraManagerView?
     private var runningRows: [RunningAppIdentity: RunningAppRowView] = [:]
+    private var processRows: [Int32: SystemProcessRowView] = [:]
     private var portRows: [String: ListeningPortRowView] = [:]
+    private var runningListContainer: AppleInsetGroupedContainer?
 
     private var cleanupMode: CleanupPageMode = .memory
     private var memoryCleanupDashboard: MemoryCleanupDashboardView?
-    private var cleanupDashboard: StorageCleanupDashboardView?
+    private var unifiedCleanupDashboard: UnifiedDiskCleanupView?
+    private let cleanupFooterBar = CleanupContextFooterBar()
+    private var cachedCleanupSnapshot: UnifiedCleanupSnapshot?
+    private var isCleanupScanning = false
     var makeDisplayConsole: () -> DisplayConsoleDashboardView = { DisplayConsoleDashboardView() }
     private var displayConsoleDashboard: DisplayConsoleDashboardView?
     private var toolboxDashboard: QuickToolboxDashboardView?
@@ -786,7 +779,7 @@ final class QuotaPopoverViewController: NSViewController {
     private var runningAppsSortMode = RunningAppsSortMode(
         rawValue: UserDefaults.standard.string(forKey: "runningAppsSortMode") ?? ""
     ) ?? .memory
-    private var systemCards: [SystemMetric.Kind: SystemMetricCard] = [:]
+    private var systemCards: [SystemMetric.Kind: any SystemMetricDisplayable] = [:]
     private var powerDashboard: PowerFlowDashboardView?
     private var isPopoverVisible = false
     private var accessibilityObserver: NSObjectProtocol?
@@ -817,13 +810,13 @@ final class QuotaPopoverViewController: NSViewController {
         rootStack.addArrangedSubview(makeHeader())
 
         configureVisiblePages()
-        rootStack.addArrangedSubview(separator())
+        rootStack.addArrangedSubview(AppleHairlineSeparatorView())
 
         accountStack.orientation = .vertical
         accountStack.alignment = .width
         accountStack.distribution = .fill
         accountStack.spacing = Tokens.spacing
-        accountStack.edgeInsets = NSEdgeInsets(top: 8, left: Tokens.padding, bottom: Tokens.padding, right: Tokens.padding)
+        accountStack.edgeInsets = NSEdgeInsets(top: 10, left: Tokens.padding, bottom: 12, right: Tokens.padding)
         accountStack.translatesAutoresizingMaskIntoConstraints = false
 
         let document = FlippedDocumentView()
@@ -845,9 +838,18 @@ final class QuotaPopoverViewController: NSViewController {
         scrollView.scrollerStyle = .overlay
         scrollView.setContentHuggingPriority(.defaultLow, for: .vertical)
         rootStack.addArrangedSubview(scrollView)
-        addChild(magpieDashboard)
-        magpieDashboard.view.isHidden = true
-        rootStack.addArrangedSubview(magpieDashboard.view)
+        cleanupFooterBar.isHidden = true
+        cleanupFooterBar.onSelectSafe = { [weak self] in
+            self?.unifiedCleanupDashboard?.selectSafeItemsInCurrentView()
+        }
+        cleanupFooterBar.onClearSelection = { [weak self] in
+            self?.unifiedCleanupDashboard?.clearSelectionInCurrentTab()
+        }
+        cleanupFooterBar.onPrimaryAction = { [weak self] in
+            self?.unifiedCleanupDashboard?.triggerPrimaryAction()
+        }
+        rootStack.addArrangedSubview(cleanupFooterBar)
+        cleanupFooterBar.widthAnchor.constraint(equalTo: rootStack.widthAnchor).isActive = true
 
         preferredContentSize = Tokens.popoverSize
 
@@ -859,6 +861,15 @@ final class QuotaPopoverViewController: NSViewController {
             MainActor.assumeIsolated {
                 self?.applyAccessibilityAppearance()
                 self?.renderSelectedPage()
+            }
+        }
+        appActiveObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.didBecomeActiveNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.refreshFullDiskAccessStatus(rescanIfNewlyGranted: true)
             }
         }
         applyAccessibilityAppearance()
@@ -885,25 +896,29 @@ final class QuotaPopoverViewController: NSViewController {
         displayConsoleDashboard?.isPresented = isPopoverVisible && selectedPage == 8
         stopSystemSampling()
         stopAppsSampling()
+        stopProcessSampling()
         stopMemoryCleanupSampling()
         portScanTask?.cancel()
         portScanTask = nil
-        stopCleanupScanning()
+        if selectedPage != 4 || cleanupMode == .memory {
+            stopCleanupScanning()
+        }
         systemCards.removeAll()
         powerDashboard = nil
         memoryCleanupDashboard = nil
-        cleanupDashboard = nil
+        unifiedCleanupDashboard = nil
         toolboxDashboard = nil
         runningToolbar = nil
+        runningListContainer = nil
         runningRows.removeAll()
+        processRows.removeAll()
         portRows.removeAll()
         accountStack.arrangedSubviews.forEach {
             accountStack.removeArrangedSubview($0)
             $0.removeFromSuperview()
         }
-        scrollView.isHidden = isServerPage
-        magpieDashboard.view.isHidden = !isServerPage
-        if !isServerPage { magpieDashboard.suspend() }
+        scrollView.isHidden = false
+        cleanupFooterBar.isHidden = !(selectedPage == 4 && cleanupMode.diskTab != nil)
         switch selectedPage {
         case 1:
             renderSystemStatusPage()
@@ -911,6 +926,7 @@ final class QuotaPopoverViewController: NSViewController {
         case 2:
             renderRunningAppsPage()
             updateAppsSamplingState()
+            updateProcessSamplingState()
         case 3:
             renderPowerFlowPage()
             updateSystemSamplingState()
@@ -920,8 +936,6 @@ final class QuotaPopoverViewController: NSViewController {
             renderToolboxPage()
         case 8:
             renderDisplayConsolePage()
-        case 5, 6:
-            if isPopoverVisible { magpieDashboard.show(page: selectedPage == 5 ? .routing : .usage) }
         default:
             renderSystemStatusPage()
             updateSystemSamplingState()
@@ -934,12 +948,6 @@ final class QuotaPopoverViewController: NSViewController {
     }
 
     private func updatePreferredHeight() {
-        if isServerPage {
-            let screen = view.window?.screen ?? NSScreen.main
-            let available = screen?.visibleFrame.size ?? NSSize(width: 1280, height: 840)
-            applyPreferredSize(NSSize(width: min(1240, available.width - 16), height: min(850, available.height - 16)))
-            return
-        }
         applyPreferredSize(NSSize(width: Tokens.popoverSize.width, height: viewHeightConstraint?.constant ?? Tokens.popoverSize.height))
         view.layoutSubtreeIfNeeded()
         scrollView.layoutSubtreeIfNeeded()
@@ -952,7 +960,8 @@ final class QuotaPopoverViewController: NSViewController {
                 document.setFrameSize(NSSize(width: Tokens.popoverSize.width, height: documentHeight))
             }
         }
-        let fittedHeight = Tokens.headerHeight + contentHeight + 2
+        let footerHeight: CGFloat = cleanupFooterBar.isHidden ? 0 : 44
+        let fittedHeight = Tokens.headerHeight + 1 + contentHeight + footerHeight
         let desired = min(Tokens.popoverSize.height, selectedPage == 8 ? fittedHeight : max(260, fittedHeight))
         applyPreferredSize(NSSize(width: Tokens.popoverSize.width, height: desired))
     }
@@ -961,7 +970,7 @@ final class QuotaPopoverViewController: NSViewController {
         viewWidthConstraint?.constant = size.width
         viewHeightConstraint?.constant = size.height
         preferredContentSize = size
-        pageControlWidthConstraint?.constant = isServerPage ? min(520, size.width - 110) : 292
+        pageControlWidthConstraint?.constant = min(338, max(128, CGFloat(segmentPages.count) * 56))
         onPreferredSizeChanged?(size)
     }
 
@@ -981,25 +990,53 @@ final class QuotaPopoverViewController: NSViewController {
     }
 
     private func renderSystemStatusPage() {
-        let placeholders = [
+        let bentoMetrics = [
             SystemMetric(kind: .cpu, title: "CPU", detail: "正在采样…", value: nil, accessibilityHelp: "所有处理器核心当前总使用率"),
             SystemMetric(kind: .gpu, title: "GPU", detail: "正在采样…", value: nil, accessibilityHelp: "图形处理器当前设备利用率"),
             SystemMetric(kind: .memory, title: "内存", detail: "正在采样…", value: nil, accessibilityHelp: "物理内存当前使用比例"),
-            SystemMetric(kind: .disk, title: "磁盘", detail: "正在采样…", value: nil, accessibilityHelp: "启动磁盘已使用容量比例"),
+            SystemMetric(kind: .disk, title: "磁盘", detail: "正在采样…", value: nil, accessibilityHelp: "启动磁盘已使用容量比例")
+        ]
+        let telemetryMetrics = [
             SystemMetric(kind: .power, title: "功率", detail: "正在读取…", value: nil, accessibilityHelp: "Apple 电源遥测中的当前系统实际功耗"),
             SystemMetric(kind: .thermal, title: "散热", detail: "正在读取…", value: nil, accessibilityHelp: "处理器温度与风扇转速"),
             SystemMetric(kind: .network, title: "网络", detail: "正在采样…", value: nil, accessibilityHelp: "当前网络上传与下载速率"),
             SystemMetric(kind: .battery, title: "电池", detail: "正在读取…", value: nil, accessibilityHelp: "电池电量、充电状态与健康信息"),
             SystemMetric(kind: .mouseBattery, title: "鼠标", detail: "正在读取…", value: nil, accessibilityHelp: "已连接鼠标的剩余电量")
         ]
-        for metric in placeholders {
-            let card = SystemMetricCard(metric: metric)
-            card.onTap = { [weak self] kind in
+
+        // 2x2 Apple Control Center Bento 核心微卡
+        for rowPair in [Array(bentoMetrics[0..<2]), Array(bentoMetrics[2..<4])] {
+            let rowStack = NSStackView()
+            rowStack.orientation = .horizontal
+            rowStack.distribution = .fillEqually
+            rowStack.spacing = 8
+            rowStack.translatesAutoresizingMaskIntoConstraints = false
+            rowStack.widthAnchor.constraint(equalToConstant: Tokens.cardWidth).isActive = true
+            for metric in rowPair {
+                let tile = SystemBentoTileView(metric: metric)
+                tile.onTap = { [weak self] kind in
+                    self?.handleMetricCardClick(kind)
+                }
+                systemCards[metric.kind] = tile
+                rowStack.addArrangedSubview(tile)
+            }
+            accountStack.addArrangedSubview(rowStack)
+        }
+
+        // 单张 Apple System Settings 风格 InsetGrouped 遥测详情卡
+        let telemetryCard = AppleInsetGroupedContainer()
+        telemetryCard.widthAnchor.constraint(equalToConstant: Tokens.cardWidth).isActive = true
+        var telemetryRows: [NSView] = []
+        for metric in telemetryMetrics {
+            let row = SystemTelemetryRowView(metric: metric)
+            row.onTap = { [weak self] kind in
                 self?.handleMetricCardClick(kind)
             }
-            systemCards[metric.kind] = card
-            accountStack.addArrangedSubview(card)
+            systemCards[metric.kind] = row
+            telemetryRows.append(row)
         }
+        telemetryCard.setRows(telemetryRows, separatorLeadingInset: 39)
+        accountStack.addArrangedSubview(telemetryCard)
     }
 
     func handleMetricCardClick(_ kind: SystemMetric.Kind) {
@@ -1010,7 +1047,7 @@ final class QuotaPopoverViewController: NSViewController {
             cleanupMode = .memory
             jumpToPage(4)
         case .disk:
-            cleanupMode = .disk
+            cleanupMode = .cache
             jumpToPage(4)
         case .power, .battery, .thermal, .mouseBattery:
             jumpToPage(3)
@@ -1037,14 +1074,16 @@ final class QuotaPopoverViewController: NSViewController {
         menuExtraView?.setPresented(visible && selectedPage == 2 && runningSubmode == .menuBar)
         displayConsoleDashboard?.isPresented = visible && selectedPage == 8
         powerDashboard?.setAnimationsActive(visible && selectedPage == 3)
-        if visible && isServerPage { magpieDashboard.show(page: selectedPage == 5 ? .routing : .usage) }
-        else { magpieDashboard.suspend() }
         updateSystemSamplingState()
         updateAppsSamplingState()
+        updateProcessSamplingState()
         updateMemoryCleanupSamplingState()
         if visible {
+            refreshFullDiskAccessStatus(rescanIfNewlyGranted: true)
             toolboxDashboard?.refreshState()
             if selectedPage == 8 { displayConsoleDashboard?.refreshAll() }
+        } else {
+            stopCleanupScanning()
         }
     }
 
@@ -1074,7 +1113,12 @@ final class QuotaPopoverViewController: NSViewController {
     }
 
     func showDiskCleanupPage() {
-        cleanupMode = .disk
+        cleanupMode = .cache
+        jumpToPage(4)
+    }
+
+    func showCleanupPage(_ mode: CleanupPageMode) {
+        cleanupMode = mode
         jumpToPage(4)
     }
 
@@ -1103,35 +1147,92 @@ final class QuotaPopoverViewController: NSViewController {
         accountStack.addArrangedSubview(dashboard)
     }
 
-    func showMagpiePage(_ page: MagpieServerPage) {
-        loadViewIfNeeded()
-        selectedPage = page == .routing ? 5 : 6
-        if !segmentPages.contains(selectedPage) {
-            UserDefaults.standard.set(true, forKey: "dashboardPageVisible\(selectedPage)")
-            configureVisiblePages()
+    private func currentFullDiskAccessStatus() -> FullDiskAccessStatus {
+        if AppDelegate.isOfflineCapture,
+           ProcessInfo.processInfo.environment["SUPER_DASHBOARD_CAPTURE_FORCE_NO_FDA"] == "1" {
+            return .notGranted
         }
-        pageControl.selectedSegment = segmentPages.firstIndex(of: selectedPage) ?? 0
-        renderSelectedPage()
-        updatePreferredHeight()
+        return FullDiskAccessManager.checkStatus()
+    }
+
+    private func refreshFullDiskAccessStatus(rescanIfNewlyGranted: Bool) {
+        let previous = fullDiskAccessStatus
+        let updated = currentFullDiskAccessStatus()
+        fullDiskAccessStatus = updated
+        unifiedCleanupDashboard?.setFullDiskAccessStatus(updated)
+        if rescanIfNewlyGranted,
+           !previous.isGranted,
+           updated.isGranted,
+           selectedPage == 4,
+           cleanupMode.diskTab != nil,
+           !isCleanupScanning {
+            cachedCleanupSnapshot = nil
+            startUnifiedCleanupScan(skipProtectedUserFolders: false)
+        }
+    }
+
+    private func openFullDiskAccessSettings() {
+        FullDiskAccessManager.openSystemSettings()
+        unifiedCleanupDashboard?.showMessage("已在系统设置打开「完全磁盘访问权限」，勾选后切回自动刷新")
     }
 
     private func renderStorageCleanupPage() {
-        let modeBar = NSSegmentedControl(
+        let modeBar = AppleSegmentedControl(
             labels: CleanupPageMode.allCases.map(\.title),
-            trackingMode: .selectOne,
+            style: .compact,
             target: self,
             action: #selector(cleanupModeChanged(_:))
         )
-        modeBar.controlSize = .small
-        modeBar.segmentStyle = .rounded
-        modeBar.segmentDistribution = .fillEqually
+        modeBar.setAccessibilityLabel("清理中心模式")
         modeBar.selectedSegment = CleanupPageMode.allCases.firstIndex(of: cleanupMode) ?? 0
         modeBar.translatesAutoresizingMaskIntoConstraints = false
         modeBar.widthAnchor.constraint(equalToConstant: Tokens.cardWidth).isActive = true
+        modeBar.heightAnchor.constraint(equalToConstant: 26).isActive = true
         accountStack.addArrangedSubview(modeBar)
 
-        switch cleanupMode {
-        case .memory:
+        if let diskTab = cleanupMode.diskTab {
+            fullDiskAccessStatus = currentFullDiskAccessStatus()
+            let dashboard = UnifiedDiskCleanupView()
+            unifiedCleanupDashboard = dashboard
+            dashboard.setFullDiskAccessStatus(fullDiskAccessStatus)
+            dashboard.setTab(diskTab)
+            dashboard.onToggleScan = { [weak self] in self?.toggleUnifiedCleanupScan() }
+            dashboard.onCleanSelected = { [weak self] items in
+                self?.confirmUnifiedCleanup(items: items)
+            }
+            dashboard.onCleanSingle = { [weak self] item in
+                self?.confirmUnifiedCleanup(items: [item])
+            }
+            dashboard.onCleanXcode = { [weak self] in
+                self?.confirmCleanXcodeDerivedData()
+            }
+            dashboard.onEmptyTrash = { [weak self] in
+                self?.confirmEmptyTrash()
+            }
+            dashboard.onAuthorizeFullDiskAccess = { [weak self] in
+                self?.openFullDiskAccessSettings()
+            }
+            dashboard.onRevealAppInFinder = {
+                FullDiskAccessManager.revealAppInFinder()
+            }
+            dashboard.onFooterStateChanged = { [weak self] state in
+                self?.cleanupFooterBar.apply(state)
+            }
+            dashboard.onHeightChanged = { [weak self] in self?.updatePreferredHeight() }
+            accountStack.addArrangedSubview(dashboard)
+            cleanupFooterBar.isHidden = false
+            cleanupFooterBar.apply(dashboard.currentFooterState)
+
+            if let cached = cachedCleanupSnapshot,
+               !(cached.skippedProtectedFolders && fullDiskAccessStatus.isGranted) {
+                dashboard.apply(snapshot: cached)
+                if isCleanupScanning {
+                    dashboard.setBusy(true, message: "正在并发扫描缓存、应用、大文件与 AI 数据…")
+                }
+            } else {
+                startUnifiedCleanupScan(skipProtectedUserFolders: !fullDiskAccessStatus.isGranted)
+            }
+        } else {
             let memView = MemoryCleanupDashboardView()
             memoryCleanupDashboard = memView
             memView.onHeightChanged = { [weak self] in self?.updatePreferredHeight() }
@@ -1145,22 +1246,21 @@ final class QuotaPopoverViewController: NSViewController {
             accountStack.addArrangedSubview(memView)
             sampleMemoryCleanupOnce()
             updateMemoryCleanupSamplingState()
-        case .disk:
-            let dashboard = StorageCleanupDashboardView()
-            cleanupDashboard = dashboard
-            dashboard.onScan = { [weak self] in self?.scanStorageCleanup() }
-            dashboard.onClean = { [weak self] items in
-                self?.confirmStorageCleanup(items: items)
-            }
-            dashboard.onHeightChanged = { [weak self] in self?.updatePreferredHeight() }
-            accountStack.addArrangedSubview(dashboard)
-            scanStorageCleanup()
         }
     }
 
     @objc private func cleanupModeChanged(_ sender: NSSegmentedControl) {
         let idx = min(max(0, sender.selectedSegment), CleanupPageMode.allCases.count - 1)
-        cleanupMode = CleanupPageMode.allCases[idx]
+        let next = CleanupPageMode.allCases[idx]
+        let previous = cleanupMode
+        cleanupMode = next
+        if let nextTab = next.diskTab, previous.diskTab != nil, let dashboard = unifiedCleanupDashboard {
+            dashboard.setTab(nextTab)
+            updateHeaderForSelectedPage()
+            scrollToTop()
+            updatePreferredHeight()
+            return
+        }
         renderSelectedPage()
     }
 
@@ -1321,87 +1421,282 @@ final class QuotaPopoverViewController: NSViewController {
         cleanupScanTask = nil
         cleanupScanCancellation?.cancel()
         cleanupScanCancellation = nil
+        isCleanupScanning = false
+        unifiedCleanupDashboard?.setBusy(false)
     }
 
-    private func scanStorageCleanup() {
-        guard selectedPage == 4, let dashboard = cleanupDashboard else { return }
+    private func toggleUnifiedCleanupScan() {
+        if isCleanupScanning {
+            stopCleanupScanning()
+            unifiedCleanupDashboard?.showMessage("已停止扫描")
+            return
+        }
+        refreshFullDiskAccessStatus(rescanIfNewlyGranted: false)
+        if !fullDiskAccessStatus.isGranted {
+            let alert = NSAlert()
+            alert.alertStyle = .informational
+            alert.messageText = "建议先一键授权全部目录"
+            alert.informativeText = "当前尚未开启「完全磁盘访问权限」。在系统设置里打开 1 个总开关即可一次授权桌面、文稿、下载与废纸篓，避免连续弹出多个目录授权框；也可以先跳过受限目录继续扫描缓存、应用与 AI 数据。"
+            alert.addButton(withTitle: "一键授权全部目录")
+            alert.addButton(withTitle: "跳过受限目录继续扫描")
+            alert.addButton(withTitle: "取消")
+            switch alert.runModal() {
+            case .alertFirstButtonReturn:
+                openFullDiskAccessSettings()
+            case .alertSecondButtonReturn:
+                startUnifiedCleanupScan(skipProtectedUserFolders: true)
+            default:
+                break
+            }
+            return
+        }
+        startUnifiedCleanupScan(skipProtectedUserFolders: false)
+    }
+
+    private func startUnifiedCleanupScan(skipProtectedUserFolders: Bool? = nil) {
+        guard selectedPage == 4, cleanupMode.diskTab != nil, let dashboard = unifiedCleanupDashboard else { return }
         stopCleanupScanning()
-        dashboard.setScanning(true)
+        let shouldSkipProtected = skipProtectedUserFolders ?? !fullDiskAccessStatus.isGranted
+        isCleanupScanning = true
+        dashboard.setBusy(
+            true,
+            message: shouldSkipProtected
+                ? "正在扫描缓存、应用与 AI 数据（已跳过受限目录）…"
+                : "正在并发扫描缓存、应用、大文件与 AI 数据…"
+        )
         let runningBundleIdentifiers = Set(
             NSWorkspace.shared.runningApplications.compactMap(\.bundleIdentifier)
         )
         let cancellation = CleanupScanCancellation()
         cleanupScanCancellation = cancellation
         cleanupScanTask = Task { [weak self, weak dashboard] in
-            let snapshot = await Task.detached(priority: .utility) {
-                StorageCleanupService.scan(
-                    runningBundleIdentifiers: runningBundleIdentifiers,
-                    shouldContinue: { !cancellation.isCancelled }
-                )
-            }.value
-            guard !Task.isCancelled, let self, self.selectedPage == 4 else { return }
-            dashboard?.setScanning(false)
+            let snapshot = await StorageCleanupService.scanUnified(
+                runningBundleIdentifiers: runningBundleIdentifiers,
+                skipProtectedUserFolders: shouldSkipProtected,
+                shouldContinue: { !cancellation.isCancelled }
+            )
+            guard !Task.isCancelled, !cancellation.isCancelled, let self else { return }
+            self.isCleanupScanning = false
+            self.cleanupScanTask = nil
+            self.cachedCleanupSnapshot = snapshot
+            guard self.selectedPage == 4, self.cleanupMode.diskTab != nil else { return }
+            dashboard?.setBusy(false)
             dashboard?.apply(snapshot: snapshot)
             self.updatedLabel.stringValue = "扫描于 \(snapshot.scannedAt.formatted(date: .omitted, time: .shortened))"
-            self.cleanupScanTask = nil
             DispatchQueue.main.async { [weak self] in
                 self?.updatePreferredHeight()
             }
         }
     }
 
-    private func confirmStorageCleanup(items: [StorageCleanupItem]) {
-        guard !items.isEmpty else { return }
+    private func confirmUnifiedCleanup(items: [StorageCleanupItem]) {
+        guard !items.isEmpty, !isCleanupScanning else { return }
+
+        let totalBytes = items.reduce(Int64(0)) { $0 + $1.bytes }
+        let isUninstall = items.allSatisfy { $0.tab == .apps }
+        let residualCount = items.reduce(0) { $0 + $1.relatedPaths.count }
 
         let alert = NSAlert()
         alert.alertStyle = .warning
-        alert.messageText = "清理选中的储存空间？"
-        alert.informativeText = "将把 \(items.count) 项（约 \(formatStorageBytes(items.reduce(0) { $0 + $1.bytes }))）移入废纸篓。不会删除文档、照片或项目源文件。"
-        alert.addButton(withTitle: "移入废纸篓")
+        if isUninstall {
+            alert.messageText = items.count == 1
+                ? "彻底卸载“\(items[0].name)”？"
+                : "彻底卸载选中的 \(items.count) 个应用？"
+            let residualPart = residualCount > 0 ? "及 \(residualCount) 项关联残留文件" : ""
+            alert.informativeText = "将把应用本体\(residualPart)（约 \(formatStorageBytes(totalBytes))）一并移入废纸篓，可从废纸篓恢复。"
+            alert.addButton(withTitle: "彻底卸载")
+        } else {
+            alert.messageText = items.count == 1
+                ? "移入废纸篓：\(items[0].name)？"
+                : "将选中的 \(items.count) 项移入废纸篓？"
+            alert.informativeText = "共约 \(formatStorageBytes(totalBytes))。移入废纸篓而非永久删除，可随时在废纸篓还原。"
+            alert.addButton(withTitle: "移入废纸篓")
+        }
         alert.addButton(withTitle: "取消")
         guard alert.runModal() == .alertFirstButtonReturn else { return }
 
-        guard let dashboard = cleanupDashboard else { return }
+        guard let dashboard = unifiedCleanupDashboard else { return }
         stopCleanupScanning()
-        dashboard.setScanning(true)
+        isCleanupScanning = true
+        dashboard.setBusy(true, message: isUninstall ? "正在卸载应用及关联残留…" : "正在移入废纸篓…")
+        StorageCleanupService.terminateAppsBeforeUninstall(items)
         let runningBundleIdentifiers = Set(
             NSWorkspace.shared.runningApplications.compactMap(\.bundleIdentifier)
         )
         let cancellation = CleanupScanCancellation()
         cleanupScanCancellation = cancellation
+        let skipProtectedAux = !fullDiskAccessStatus.isGranted
         cleanupScanTask = Task { [weak self, weak dashboard] in
-            let result = await Task.detached(priority: .utility) {
-                StorageCleanupService.remove(
+            let (result, freshAux) = await Task.detached(priority: .userInitiated) {
+                let res = StorageCleanupService.remove(
                     items: items,
                     runningBundleIdentifiers: runningBundleIdentifiers,
                     shouldContinue: { !cancellation.isCancelled }
                 )
-            }.value
-            let freshSnapshot = await Task.detached(priority: .utility) {
-                StorageCleanupService.scan(
-                    runningBundleIdentifiers: runningBundleIdentifiers,
+                let aux = StorageCleanupService.computeAuxDiskStats(
+                    skipProtectedUserFolders: skipProtectedAux,
                     shouldContinue: { !cancellation.isCancelled }
                 )
+                return (res, aux)
             }.value
-            guard !Task.isCancelled, let self, self.selectedPage == 4 else { return }
-            dashboard?.setScanning(false)
+            guard !Task.isCancelled, let self else { return }
+            self.isCleanupScanning = false
+            self.cleanupScanTask = nil
+
             let message: String
             if result.removedCount > 0 {
-                message = "已移入废纸篓 \(result.removedCount) 项，释放约 \(formatStorageBytes(result.reclaimedBytes))"
+                let verb = isUninstall ? "已卸载并移入废纸篓" : "已移入废纸篓"
+                let skippedNote = result.skippedCount > 0 ? "（跳过 \(result.skippedCount) 项）" : ""
+                message = "\(verb) \(result.removedCount) 项 · 释放 \(formatStorageBytes(result.reclaimedBytes))\(skippedNote)"
             } else if let firstError = result.errors.first {
-                message = "没有可移入的项目：\(firstError)"
+                message = "权限受限或未能移入：\(firstError)"
             } else {
-                message = "没有项目被移入废纸篓"
+                message = "没有项目被移入废纸篓（可能正在运行或受保护）"
             }
-            dashboard?.apply(snapshot: freshSnapshot, message: message)
+
+            if let cached = self.cachedCleanupSnapshot {
+                let updated = cached.removing(ids: result.removedIDs, auxStats: freshAux)
+                self.cachedCleanupSnapshot = updated
+                if self.selectedPage == 4, self.cleanupMode.diskTab != nil {
+                    dashboard?.setBusy(false)
+                    dashboard?.apply(snapshot: updated, message: message)
+                }
+            } else {
+                dashboard?.setBusy(false, message: message)
+            }
             self.updatedLabel.stringValue = "清理完成 · \(Date().formatted(date: .omitted, time: .shortened))"
-            self.cleanupScanTask = nil
             DispatchQueue.main.async { [weak self] in self?.updatePreferredHeight() }
         }
     }
 
-    private func formatStorageBytes(_ bytes: Int64) -> String {
-        ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
+    private func confirmCleanXcodeDerivedData() {
+        guard !isCleanupScanning else { return }
+        let xcodeBytes = cachedCleanupSnapshot?.auxStats.xcodeDerivedDataBytes ?? 0
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = "清理 Xcode DerivedData？"
+        alert.informativeText = xcodeBytes > 0
+            ? "当前占用约 \(formatStorageBytes(xcodeBytes))。仅移除编译中间缓存，不影响工程源码，下次构建时会自动重新生成。"
+            : "仅移除编译中间缓存，不影响工程源码，下次构建时会自动重新生成。"
+        alert.addButton(withTitle: xcodeBytes > 0 ? "立即清理（\(formatStorageBytes(xcodeBytes))）" : "立即清理")
+        alert.addButton(withTitle: "取消")
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+
+        guard let dashboard = unifiedCleanupDashboard else { return }
+        stopCleanupScanning()
+        isCleanupScanning = true
+        dashboard.setBusy(true, message: "正在清理 Xcode DerivedData…")
+        let derivedPath = URL(fileURLWithPath: NSHomeDirectory() + "/Library/Developer/Xcode/DerivedData").standardizedFileURL.path
+        let skipProtectedAux = !fullDiskAccessStatus.isGranted
+        cleanupScanTask = Task { [weak self, weak dashboard] in
+            let (outcome, aux) = await Task.detached(priority: .userInitiated) {
+                (
+                    StorageCleanupService.cleanXcodeDerivedData(),
+                    StorageCleanupService.computeAuxDiskStats(skipProtectedUserFolders: skipProtectedAux)
+                )
+            }.value
+            guard !Task.isCancelled, let self else { return }
+            self.isCleanupScanning = false
+            self.cleanupScanTask = nil
+
+            let message: String
+            if outcome.removedCount == 0 && outcome.failedCount == 0 {
+                message = "Xcode DerivedData 当前为空，无需清理"
+            } else if outcome.removedCount == 0 && outcome.failedCount > 0 {
+                message = "清理 Xcode 缓存失败，请检查权限或先关闭 Xcode"
+            } else {
+                message = "Xcode DerivedData 已清理 · 释放 \(formatStorageBytes(outcome.freedBytes))"
+            }
+
+            if let cached = self.cachedCleanupSnapshot {
+                let updated = cached.removing(ids: [derivedPath], auxStats: aux)
+                self.cachedCleanupSnapshot = updated
+                dashboard?.setBusy(false)
+                dashboard?.apply(snapshot: updated, message: message)
+            } else {
+                dashboard?.setBusy(false)
+                dashboard?.updateAuxStats(aux, message: message)
+            }
+            DispatchQueue.main.async { [weak self] in self?.updatePreferredHeight() }
+        }
+    }
+
+    private func confirmEmptyTrash() {
+        guard !isCleanupScanning else { return }
+        refreshFullDiskAccessStatus(rescanIfNewlyGranted: false)
+        if !fullDiskAccessStatus.isGranted {
+            let fdaAlert = NSAlert()
+            fdaAlert.alertStyle = .informational
+            fdaAlert.messageText = "清空废纸篓建议先开启完全磁盘访问"
+            fdaAlert.informativeText = "在系统设置开启 1 个总开关后，即可直接统计和清空废纸篓，无需再单独申请访达自动化权限。"
+            fdaAlert.addButton(withTitle: "一键授权全部目录")
+            fdaAlert.addButton(withTitle: "仍尝试通过访达清空")
+            fdaAlert.addButton(withTitle: "取消")
+            switch fdaAlert.runModal() {
+            case .alertFirstButtonReturn:
+                openFullDiskAccessSettings()
+                return
+            case .alertSecondButtonReturn:
+                break
+            default:
+                return
+            }
+        }
+        let trashBytes = cachedCleanupSnapshot?.auxStats.trashBytes ?? 0
+        let trashCount = cachedCleanupSnapshot?.auxStats.trashCount ?? 0
+        let alert = NSAlert()
+        alert.alertStyle = .critical
+        alert.messageText = "确定永久清空废纸篓？"
+        alert.informativeText = trashBytes > 0
+            ? "将永久删除废纸篓中的 \(trashCount) 项（约 \(formatStorageBytes(trashBytes))），清空后文件无法恢复。"
+            : "清空后文件无法恢复。"
+        alert.addButton(withTitle: trashBytes > 0 ? "永久清空（\(formatStorageBytes(trashBytes))）" : "永久清空废纸篓")
+        alert.addButton(withTitle: "取消")
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+
+        guard let dashboard = unifiedCleanupDashboard else { return }
+        stopCleanupScanning()
+        isCleanupScanning = true
+        dashboard.setBusy(true, message: "正在清空废纸篓…")
+        let skipProtectedAux = !fullDiskAccessStatus.isGranted
+        cleanupScanTask = Task { [weak self, weak dashboard] in
+            let (outcome, aux) = await Task.detached(priority: .userInitiated) {
+                (
+                    StorageCleanupService.emptyTrash(),
+                    StorageCleanupService.computeAuxDiskStats(skipProtectedUserFolders: skipProtectedAux)
+                )
+            }.value
+            guard !Task.isCancelled, let self else { return }
+            self.isCleanupScanning = false
+            self.cleanupScanTask = nil
+
+            let message: String
+            if let errorMessage = outcome.errorMessage {
+                message = errorMessage
+            } else if outcome.usedFinderFallback {
+                message = "已通过访达清空废纸篓"
+            } else if outcome.removedCount == 0 && outcome.failedCount == 0 {
+                message = "废纸篓当前已为空"
+            } else if outcome.removedCount == 0 && outcome.failedCount > 0 {
+                message = "部分文件受保护，请授予完全磁盘访问权限后重试"
+            } else {
+                message = "废纸篓已清空 · 释放 \(formatStorageBytes(outcome.freedBytes))"
+            }
+
+            dashboard?.setBusy(false)
+            dashboard?.updateAuxStats(aux, message: message)
+            if let cached = self.cachedCleanupSnapshot {
+                self.cachedCleanupSnapshot = UnifiedCleanupSnapshot(
+                    cacheCategories: cached.cacheCategories,
+                    apps: cached.apps,
+                    bigFiles: cached.bigFiles,
+                    aiData: cached.aiData,
+                    auxStats: aux,
+                    scannedAt: cached.scannedAt,
+                    skippedProtectedFolders: cached.skippedProtectedFolders
+                )
+            }
+        }
     }
 
     private func updateSystemSamplingState() {
@@ -1453,7 +1748,9 @@ final class QuotaPopoverViewController: NSViewController {
         let toolbar = runningToolbar ?? RunningAppsToolbarView(
             mode: runningAppsSortMode,
             submode: runningSubmode,
-            query: runningSearchQuery
+            query: runningSearchQuery,
+            processSort: processSortOrder,
+            processFilter: processKindFilter
         )
         runningToolbar = toolbar
         toolbar.translatesAutoresizingMaskIntoConstraints = false
@@ -1468,7 +1765,11 @@ final class QuotaPopoverViewController: NSViewController {
             guard let self else { return }
             self.runningSubmode = sub
             self.updateAppsSamplingState()
+            self.updateProcessSamplingState()
             if sub == .ports { self.triggerPortScan() }
+            if sub == .processes && self.systemProcesses.isEmpty {
+                Task { @MainActor [weak self] in await self?.refreshProcessesOnce() }
+            }
             self.rebuildRunningListItems()
         }
         toolbar.onSearchChange = { [weak self] q in
@@ -1479,8 +1780,24 @@ final class QuotaPopoverViewController: NSViewController {
         toolbar.onRefreshPorts = { [weak self] in
             self?.triggerPortScan()
         }
+        toolbar.onProcessSortChange = { [weak self] order in
+            guard let self else { return }
+            self.processSortOrder = order
+            self.rebuildRunningListItems()
+        }
+        toolbar.onProcessFilterChange = { [weak self] filter in
+            guard let self else { return }
+            self.processKindFilter = filter
+            self.rebuildRunningListItems()
+        }
+        toolbar.onRefreshProcesses = { [weak self] in
+            Task { @MainActor [weak self] in await self?.refreshProcessesOnce() }
+        }
         accountStack.addArrangedSubview(toolbar)
         if runningSubmode == .ports { triggerPortScan() }
+        if runningSubmode == .processes && systemProcesses.isEmpty {
+            Task { @MainActor [weak self] in await self?.refreshProcessesOnce() }
+        }
         rebuildRunningListItems()
     }
 
@@ -1494,7 +1811,7 @@ final class QuotaPopoverViewController: NSViewController {
                 managerView.onHeightChanged = { [weak self] in self?.updatePreferredHeight() }
                 menuExtraView = managerView
             }
-            runningToolbar?.updateSummary("", submode: .menuBar, mode: runningAppsSortMode)
+            runningToolbar?.updateSummary("", submode: .menuBar, mode: runningAppsSortMode, processSort: processSortOrder, processFilter: processKindFilter)
             replaceRunningContent(with: [managerView])
             managerView.setPresented(isPopoverVisible)
             updatePreferredHeight()
@@ -1503,6 +1820,68 @@ final class QuotaPopoverViewController: NSViewController {
         menuExtraView?.setPresented(false)
         let q = runningSearchQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
 
+        if runningSubmode == .processes {
+            runningToolbar?.updateSummary(
+                "",
+                submode: .processes,
+                mode: runningAppsSortMode,
+                processSort: processSortOrder,
+                processFilter: processKindFilter
+            )
+            if systemProcesses.isEmpty {
+                replaceRunningContent(with: [messageView(
+                    icon: "waveform.path.ecg",
+                    text: "正在采样活跃进程…",
+                    color: .secondaryLabelColor
+                )])
+                updatePreferredHeight()
+                return
+            }
+            let filtered = SystemProcessHelpers.filterAndSort(
+                systemProcesses,
+                query: runningSearchQuery,
+                kindFilter: processKindFilter,
+                sortOrder: processSortOrder
+            )
+            let guiCount = systemProcesses.filter(\.isGUIApp).count
+            let bgCount = systemProcesses.count - guiCount
+            let summaryRow = makeCompactSummaryStrip(
+                text: "活跃 \(systemProcesses.count)（应用 \(guiCount) · 后台 \(bgCount)）\(filtered.count < systemProcesses.count ? " · 匹配 \(filtered.count)" : "")"
+            )
+
+            let activePIDs = Set(systemProcesses.map(\.pid))
+            processRows = processRows.filter { activePIDs.contains($0.key) }
+
+            let displayed = filtered.prefix(60)
+            var itemRows: [NSView] = []
+            for entry in displayed {
+                let row: SystemProcessRowView
+                if let existing = processRows[entry.pid] {
+                    row = existing
+                    row.update(entry: entry)
+                } else {
+                    row = SystemProcessRowView(entry: entry)
+                    processRows[entry.pid] = row
+                }
+                row.onQuit = { [weak self] target in
+                    self?.terminateSystemProcess(target, force: false)
+                }
+                row.onForceQuit = { [weak self] target in
+                    self?.terminateSystemProcess(target, force: true)
+                }
+                itemRows.append(row)
+            }
+            if itemRows.isEmpty {
+                replaceRunningContent(with: [summaryRow, messageView(icon: "magnifyingglass", text: "没有匹配的进程", color: .secondaryLabelColor)])
+            } else {
+                let container = ensureRunningListContainer()
+                container.setRows(itemRows, separatorLeadingInset: 42)
+                replaceRunningContent(with: [summaryRow, container])
+            }
+            updatePreferredHeight()
+            return
+        }
+
         if runningSubmode == .ports {
             let filtered = listeningPorts.filter { item in
                 guard !q.isEmpty else { return true }
@@ -1510,7 +1889,7 @@ final class QuotaPopoverViewController: NSViewController {
                     || item.processName.lowercased().contains(q)
                     || "\(item.pid)".contains(q)
             }
-            runningToolbar?.updateSummary("监听 \(filtered.count) 个端口", submode: .ports, mode: runningAppsSortMode)
+            runningToolbar?.updateSummary("监听 \(filtered.count) 个端口", submode: .ports, mode: runningAppsSortMode, processSort: processSortOrder, processFilter: processKindFilter)
             if filtered.isEmpty {
                 replaceRunningContent(with: [messageView(
                     icon: "network",
@@ -1518,7 +1897,7 @@ final class QuotaPopoverViewController: NSViewController {
                     color: .secondaryLabelColor
                 )])
             } else {
-                var rows: [NSView] = []
+                var itemRows: [NSView] = []
                 let identities = Set(listeningPorts.map(\.id))
                 portRows = portRows.filter { identities.contains($0.key) }
                 for item in filtered {
@@ -1528,24 +1907,23 @@ final class QuotaPopoverViewController: NSViewController {
                         row.update(item: item)
                     } else {
                         row = ListeningPortRowView(item: item)
-                        row.translatesAutoresizingMaskIntoConstraints = false
-                        row.widthAnchor.constraint(equalToConstant: Tokens.cardWidth).isActive = true
-                        row.heightAnchor.constraint(equalToConstant: 48).isActive = true
                         portRows[item.id] = row
                     }
                     row.onTerminatePID = { [weak self] target in
                         self?.confirmKillPortProcess(target)
                     }
-                    rows.append(row)
+                    itemRows.append(row)
                 }
-                replaceRunningContent(with: rows)
+                let container = ensureRunningListContainer()
+                container.setRows(itemRows, separatorLeadingInset: 76)
+                replaceRunningContent(with: [container])
             }
             updatePreferredHeight()
             return
         }
 
         if runningApps.isEmpty {
-            runningToolbar?.updateSummary("采样中…", submode: .apps, mode: runningAppsSortMode)
+            runningToolbar?.updateSummary("采样中…", submode: .apps, mode: runningAppsSortMode, processSort: processSortOrder, processFilter: processKindFilter)
             replaceRunningContent(with: [messageView(icon: "arrow.triangle.2.circlepath", text: "正在读取运行中应用…", color: .secondaryLabelColor)])
             updatePreferredHeight()
             return
@@ -1570,11 +1948,11 @@ final class QuotaPopoverViewController: NSViewController {
         }
         let totalMem = filteredApps.reduce(UInt64(0)) { $0 + $1.residentMemoryBytes }
         let memStr = ByteCountFormatter.string(fromByteCount: Int64(min(totalMem, UInt64(Int64.max))), countStyle: .memory)
-        runningToolbar?.updateSummary("\(filteredApps.count) 个 · \(memStr)", submode: .apps, mode: runningAppsSortMode)
+        runningToolbar?.updateSummary("\(filteredApps.count) 个 · \(memStr)", submode: .apps, mode: runningAppsSortMode, processSort: processSortOrder, processFilter: processKindFilter)
 
         let identities = Set(runningApps.map(\.identity))
         runningRows = runningRows.filter { identities.contains($0.key) }
-        var rows: [NSView] = []
+        var itemRows: [NSView] = []
         for app in filteredApps {
             let row: RunningAppRowView
             if let existing = runningRows[app.identity] {
@@ -1582,9 +1960,6 @@ final class QuotaPopoverViewController: NSViewController {
                 row.update(app: app)
             } else {
                 row = RunningAppRowView(app: app)
-                row.translatesAutoresizingMaskIntoConstraints = false
-                row.widthAnchor.constraint(equalToConstant: Tokens.cardWidth).isActive = true
-                row.heightAnchor.constraint(equalToConstant: 52).isActive = true
                 runningRows[app.identity] = row
             }
             row.onKill = { [weak self] in self?.confirmForceQuit(app) }
@@ -1595,13 +1970,24 @@ final class QuotaPopoverViewController: NSViewController {
                     self.rebuildRunningListItems()
                 }
             }
-            rows.append(row)
+            itemRows.append(row)
         }
-        if rows.isEmpty {
-            rows.append(messageView(icon: "magnifyingglass", text: "没有匹配的应用", color: .secondaryLabelColor))
+        if itemRows.isEmpty {
+            replaceRunningContent(with: [messageView(icon: "magnifyingglass", text: "没有匹配的应用", color: .secondaryLabelColor)])
+        } else {
+            let container = ensureRunningListContainer()
+            container.setRows(itemRows, separatorLeadingInset: 48)
+            replaceRunningContent(with: [container])
         }
-        replaceRunningContent(with: rows)
         updatePreferredHeight()
+    }
+
+    private func ensureRunningListContainer() -> AppleInsetGroupedContainer {
+        if let runningListContainer { return runningListContainer }
+        let container = AppleInsetGroupedContainer()
+        container.widthAnchor.constraint(equalToConstant: Tokens.cardWidth).isActive = true
+        runningListContainer = container
+        return container
     }
 
     private func replaceRunningContent(with rows: [NSView]) {
@@ -1653,6 +2039,85 @@ final class QuotaPopoverViewController: NSViewController {
     private func stopAppsSampling() {
         appsSamplingTask?.cancel()
         appsSamplingTask = nil
+    }
+
+    private func updateProcessSamplingState() {
+        guard isPopoverVisible, selectedPage == 2, runningSubmode == .processes else {
+            stopProcessSampling()
+            return
+        }
+        guard processSamplingTask == nil else { return }
+        processSamplingTask = Task { [weak self] in
+            while !Task.isCancelled {
+                guard let self, self.isPopoverVisible, self.selectedPage == 2, self.runningSubmode == .processes else { return }
+                await self.refreshProcessesOnce()
+                try? await Task.sleep(for: .seconds(2))
+            }
+        }
+    }
+
+    private func stopProcessSampling() {
+        processSamplingTask?.cancel()
+        processSamplingTask = nil
+    }
+
+    private func refreshProcessesOnce() async {
+        let entries = await SystemProcessMonitor.snapshot()
+        guard !Task.isCancelled, selectedPage == 2 else { return }
+        systemProcesses = entries
+        if runningSubmode == .processes {
+            rebuildRunningListItems()
+        }
+    }
+
+    private func terminateSystemProcess(_ entry: SystemProcessEntry, force: Bool) {
+        if force {
+            let alert = NSAlert()
+            alert.alertStyle = .critical
+            alert.messageText = "强制结束进程“\(entry.name)”？"
+            alert.informativeText = "将向 PID \(entry.pid) 发送强制终止信号（SIGKILL），未保存数据会丢失。"
+            alert.addButton(withTitle: "强制结束")
+            alert.addButton(withTitle: "取消")
+            guard alert.runModal() == .alertFirstButtonReturn else { return }
+        }
+        let result = SystemProcessMonitor.terminate(entry, force: force)
+        switch result {
+        case .requested:
+            updatedLabel.stringValue = "\(force ? "已强制结束" : "已发送退出指令")：\(entry.name) (PID \(entry.pid))"
+            Task { @MainActor [weak self] in
+                try? await Task.sleep(for: .milliseconds(350))
+                await self?.refreshProcessesOnce()
+            }
+        case .protectedProcess:
+            showActionError("系统或仪表盘自身受保护进程无法结束")
+        case .identityChanged:
+            showActionError("进程身份已变化，列表将自动刷新")
+            Task { @MainActor [weak self] in await self?.refreshProcessesOnce() }
+        case .processNotRunning:
+            systemProcesses.removeAll { $0.pid == entry.pid }
+            rebuildRunningListItems()
+        case .failed(let code):
+            showActionError("未能结束“\(entry.name)”（错误码 \(code)，可能需更高权限）")
+        }
+    }
+
+    private func makeCompactSummaryStrip(text: String) -> NSView {
+        let label = NSTextField(labelWithString: text)
+        label.font = .monospacedDigitSystemFont(ofSize: 10, weight: .medium)
+        label.textColor = .secondaryLabelColor
+        label.lineBreakMode = .byTruncatingTail
+        label.translatesAutoresizingMaskIntoConstraints = false
+        let holder = NSView()
+        holder.translatesAutoresizingMaskIntoConstraints = false
+        holder.addSubview(label)
+        NSLayoutConstraint.activate([
+            holder.widthAnchor.constraint(equalToConstant: Tokens.cardWidth),
+            label.leadingAnchor.constraint(equalTo: holder.leadingAnchor, constant: 4),
+            label.trailingAnchor.constraint(equalTo: holder.trailingAnchor, constant: -4),
+            label.topAnchor.constraint(equalTo: holder.topAnchor, constant: 1),
+            label.bottomAnchor.constraint(equalTo: holder.bottomAnchor, constant: -1)
+        ])
+        return holder
     }
 
     private func refreshRunningAppsPage() {
@@ -1757,7 +2222,11 @@ final class QuotaPopoverViewController: NSViewController {
                     NSGraphicsContext.saveGraphicsState()
                     NSGraphicsContext.current = context
                     target.effectiveAppearance.performAsCurrentDrawingAppearance {
-                        NSColor.windowBackgroundColor.setFill()
+                        let dark = AppleDesign.isDark(in: target)
+                        let backdropColor = dark
+                            ? NSColor(srgbRed: 0.115, green: 0.118, blue: 0.130, alpha: 1.0)
+                            : NSColor(srgbRed: 0.945, green: 0.949, blue: 0.961, alpha: 1.0)
+                        backdropColor.setFill()
                         NSRect(x: 0, y: 0, width: bitmap.pixelsWide, height: bitmap.pixelsHigh).fill(using: .destinationOver)
                     }
                     NSGraphicsContext.restoreGraphicsState()
@@ -1776,17 +2245,9 @@ final class QuotaPopoverViewController: NSViewController {
         pageControl.translatesAutoresizingMaskIntoConstraints = false
         pageControl.target = self
         pageControl.action = #selector(changePage)
-        pageControl.segmentDistribution = .fillEqually
-        pageControl.segmentStyle = .capsule
-        pageControl.controlSize = .large
-        pageControl.font = .systemFont(ofSize: 11.5, weight: .semibold)
         pageControl.setAccessibilityLabel("页面切换")
-        pageControl.toolTip = "切换状态、运行、电源、清理、屏幕、工具、路由和用量"
+        pageControl.toolTip = "切换状态、运行、电源、清理、屏幕和工具"
 
-        refreshButton.image = NSImage(systemSymbolName: "ellipsis", accessibilityDescription: "更多")
-        refreshButton.imagePosition = .imageOnly
-        refreshButton.controlSize = .regular
-        Tokens.applyMenuButtonStyle(refreshButton)
         refreshButton.target = self
         refreshButton.action = #selector(showMoreMenu(_:))
         refreshButton.toolTip = "页面与更多操作"
@@ -1807,15 +2268,15 @@ final class QuotaPopoverViewController: NSViewController {
         pageControlWidthConstraint = pageWidth
         NSLayoutConstraint.activate([
             pageControl.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: Tokens.padding),
-            pageControl.trailingAnchor.constraint(lessThanOrEqualTo: refreshButton.leadingAnchor, constant: -6),
+            pageControl.trailingAnchor.constraint(lessThanOrEqualTo: refreshButton.leadingAnchor, constant: -8),
             pageControl.centerYAnchor.constraint(equalTo: container.centerYAnchor),
             pageWidth,
             pageControl.heightAnchor.constraint(equalToConstant: 30),
 
             refreshButton.trailingAnchor.constraint(equalTo: container.trailingAnchor, constant: -Tokens.padding),
             refreshButton.centerYAnchor.constraint(equalTo: container.centerYAnchor),
-            refreshButton.widthAnchor.constraint(equalToConstant: 30),
-            refreshButton.heightAnchor.constraint(equalToConstant: 30),
+            refreshButton.widthAnchor.constraint(equalToConstant: 28),
+            refreshButton.heightAnchor.constraint(equalToConstant: 28),
 
             refreshSpin.centerXAnchor.constraint(equalTo: refreshButton.centerXAnchor),
             refreshSpin.centerYAnchor.constraint(equalTo: refreshButton.centerYAnchor)
@@ -1830,7 +2291,7 @@ final class QuotaPopoverViewController: NSViewController {
             updatedLabel.stringValue = "每 1 秒实时更新"
         case 2:
             headerTitleLabel.stringValue = "运行中"
-            updatedLabel.stringValue = "应用、监听端口与菜单栏"
+            updatedLabel.stringValue = "应用、全量进程、监听端口与菜单栏"
         case 3:
             headerTitleLabel.stringValue = "电源流向"
             updatedLabel.stringValue = "Mac 每 1 秒 · 设备每 5 分钟"
@@ -1840,12 +2301,9 @@ final class QuotaPopoverViewController: NSViewController {
         case 8:
             headerTitleLabel.stringValue = "屏幕"
             updatedLabel.stringValue = ""
-        case 5, 6:
-            headerTitleLabel.stringValue = "服务器模型"
-            updatedLabel.stringValue = "Magpie · 服务器实时数据"
         default:
-            headerTitleLabel.stringValue = cleanupMode == .memory ? "内存深度透视与清理" : "清理储存空间"
-            updatedLabel.stringValue = cleanupMode == .memory ? "四维内存拆解 · 无损安全释放" : "按需扫描 · 移入废纸篓"
+            headerTitleLabel.stringValue = cleanupMode == .memory ? "内存深度透视与清理" : "轻量化清理工作台"
+            updatedLabel.stringValue = cleanupMode == .memory ? "四维内存拆解 · 无损安全释放" : "缓存 · 卸载 · 大文件 · AI 数据"
         }
     }
 
@@ -1861,68 +2319,24 @@ final class QuotaPopoverViewController: NSViewController {
         case "toolsFirst": baseOrder = [7, 8, 1, 4, 3, 2]
         default: baseOrder = [1, 2, 3, 4, 8, 7]
         }
-        segmentPages = (baseOrder + [5, 6]).filter { page in
+        segmentPages = baseOrder.filter { page in
             let key = "dashboardPageVisible\(page)"
             return page == requestedPage || (defaults.object(forKey: key) as? Bool ?? true)
         }
         if segmentPages.isEmpty { segmentPages = [1] }
         if !segmentPages.contains(selectedPage) { selectedPage = segmentPages[0] }
-        let labels = [1: "状态", 2: "运行", 3: "电源", 4: "清理", 8: "屏幕", 7: "工具", 5: "路由", 6: "用量"]
+        let labels = [1: "状态", 2: "运行", 3: "电源", 4: "清理", 8: "屏幕", 7: "工具"]
         pageControl.segmentCount = segmentPages.count
-        pageControl.font = .systemFont(ofSize: segmentPages.count >= 7 ? 10.5 : 11.5, weight: .semibold)
+        pageControl.font = .systemFont(ofSize: 11.5, weight: .semibold)
         pageControlWidthConstraint?.constant = min(
-            340,
+            338,
             max(128, CGFloat(segmentPages.count) * 56)
         )
         for (segment, page) in segmentPages.enumerated() {
             pageControl.setLabel(labels[page] ?? "", forSegment: segment)
         }
         pageControl.selectedSegment = segmentPages.firstIndex(of: selectedPage) ?? 0
-    }
-
-    private func makeFooter() -> NSView {
-        let container = NSView()
-        container.heightAnchor.constraint(equalToConstant: Tokens.footerHeight).isActive = true
-
-        let settings = NSButton(title: "设置", target: self, action: #selector(settings))
-        settings.image = NSImage(systemSymbolName: "gearshape", accessibilityDescription: nil)
-        settings.imagePosition = .imageLeading
-        settings.font = .systemFont(ofSize: 12, weight: .semibold)
-        Tokens.applyMenuButtonStyle(settings)
-        settings.setAccessibilityLabel("打开设置")
-        settings.setAccessibilityHelp("管理菜单栏数字、显示页面与提醒")
-        settings.translatesAutoresizingMaskIntoConstraints = false
-
-        let quit = NSButton(title: "退出", target: self, action: #selector(quit))
-        quit.font = .systemFont(ofSize: 12, weight: .semibold)
-        Tokens.applyMenuButtonStyle(quit)
-        quit.setAccessibilityLabel("退出 \(AppBrand.displayName)")
-        quit.setAccessibilityHelp("关闭菜单栏应用")
-        quit.translatesAutoresizingMaskIntoConstraints = false
-
-        container.addSubview(settings)
-        container.addSubview(quit)
-
-        NSLayoutConstraint.activate([
-            settings.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: Tokens.padding),
-            settings.centerYAnchor.constraint(equalTo: container.centerYAnchor),
-            settings.heightAnchor.constraint(equalToConstant: 38),
-            settings.widthAnchor.constraint(greaterThanOrEqualToConstant: 84),
-            quit.trailingAnchor.constraint(equalTo: container.trailingAnchor, constant: -Tokens.padding),
-            quit.centerYAnchor.constraint(equalTo: container.centerYAnchor),
-            quit.heightAnchor.constraint(equalToConstant: 38),
-            quit.widthAnchor.constraint(greaterThanOrEqualToConstant: 76)
-        ])
-        return container
-    }
-
-    private func separator() -> NSBox {
-        let box = NSBox()
-        box.boxType = .custom
-        box.borderWidth = 0
-        box.fillColor = NSColor.separatorColor.withAlphaComponent(0.45)
-        box.heightAnchor.constraint(equalToConstant: 1).isActive = true
-        return box
+        pageControl.needsDisplay = true
     }
 
     private func messageView(icon: String, text: String, color: NSColor) -> NSView {
@@ -1955,9 +2369,7 @@ final class QuotaPopoverViewController: NSViewController {
             ("电源流向", 3),
             ("内存与磁盘清理", 4),
             ("显示器控制台", 8),
-            ("快捷工具箱", 7),
-            ("模型路由", 5),
-            ("用量概览", 6)
+            ("快捷工具箱", 7)
         ]
         for (title, p) in pageItems {
             let item = NSMenuItem(title: title, action: #selector(jumpPageFromMoreMenu(_:)), keyEquivalent: "")
@@ -1986,171 +2398,6 @@ final class QuotaPopoverViewController: NSViewController {
 
     @objc private func settings() { onSettings?() }
     @objc private func quit() { onQuit?() }
-}
-
-@MainActor
-final class SystemMetricCard: LiquidGlassCardView {
-    var onTap: ((SystemMetric.Kind) -> Void)?
-    private let valueLabel = NSTextField(labelWithString: "")
-    private let progress = QuotaProgressBar(value: 0, color: .secondaryLabelColor)
-    private var kind: SystemMetric.Kind
-    private var currentMetric: SystemMetric
-
-    var debugSnapshot: [String: Any] {
-        ["kind": kind.rawValue, "detail": currentMetric.detail, "value": currentMetric.clampedValue as Any]
-    }
-
-    init(metric: SystemMetric) {
-        kind = metric.kind
-        currentMetric = metric
-        super.init(frame: .zero)
-        translatesAutoresizingMaskIntoConstraints = false
-        widthAnchor.constraint(equalToConstant: Tokens.cardWidth).isActive = true
-        heightAnchor.constraint(equalToConstant: 60).isActive = true
-
-        let stack = NSStackView()
-        stack.orientation = .vertical
-        stack.spacing = 8
-        stack.edgeInsets = NSEdgeInsets(top: 10, left: 12, bottom: 10, right: 12)
-        stack.translatesAutoresizingMaskIntoConstraints = false
-        addSubview(stack)
-
-        let row = NSStackView()
-        row.orientation = .horizontal
-        row.alignment = .centerY
-        row.spacing = 8
-        let icon = NSImageView(
-            image: NSImage(
-                systemSymbolName: symbol(for: metric.kind),
-                accessibilityDescription: nil
-            )!
-        )
-        icon.contentTintColor = .secondaryLabelColor
-        icon.symbolConfiguration = .init(pointSize: 11, weight: .medium)
-        icon.translatesAutoresizingMaskIntoConstraints = false
-        icon.widthAnchor.constraint(equalToConstant: 16).isActive = true
-        icon.heightAnchor.constraint(equalToConstant: 16).isActive = true
-        let title = NSTextField(labelWithString: metric.title)
-        title.font = .systemFont(ofSize: 13, weight: .medium)
-        title.setContentCompressionResistancePriority(.required, for: .horizontal)
-        valueLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-        valueLabel.font = .monospacedDigitSystemFont(ofSize: 15, weight: .semibold)
-        valueLabel.lineBreakMode = .byTruncatingTail
-        valueLabel.alignment = .right
-        row.addArrangedSubview(icon)
-        row.addArrangedSubview(title)
-        row.addArrangedSubview(NSView())
-        row.addArrangedSubview(valueLabel)
-
-        progress.translatesAutoresizingMaskIntoConstraints = false
-        progress.heightAnchor.constraint(equalToConstant: 5).isActive = true
-        stack.addArrangedSubview(row)
-        stack.addArrangedSubview(progress)
-        NSLayoutConstraint.activate([
-            stack.leadingAnchor.constraint(equalTo: leadingAnchor),
-            stack.trailingAnchor.constraint(equalTo: trailingAnchor),
-            stack.topAnchor.constraint(equalTo: topAnchor),
-            stack.bottomAnchor.constraint(equalTo: bottomAnchor)
-        ])
-        update(metric)
-    }
-
-    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
-
-    override func mouseUp(with event: NSEvent) {
-        super.mouseUp(with: event)
-        let loc = convert(event.locationInWindow, from: nil)
-        if bounds.contains(loc) {
-            onTap?(kind)
-        }
-    }
-
-    func update(_ metric: SystemMetric) {
-        kind = metric.kind
-        currentMetric = metric
-        if metric.kind == .disk {
-            valueLabel.stringValue = metric.detail.components(separatedBy: "（").first ?? metric.detail
-        } else {
-            valueLabel.stringValue = metric.detail
-        }
-        valueLabel.toolTip = metric.detail
-        valueLabel.font = .monospacedDigitSystemFont(ofSize: valueLabel.stringValue.count > 26 ? 12.5 : 15, weight: .semibold)
-        valueLabel.textColor = color(for: metric)
-        progress.update(value: metric.clampedValue ?? 0, color: color(for: metric), animated: !Tokens.reduceMotion)
-        setAccessibilityRole(.group)
-        setAccessibilityLabel(metric.title)
-        setAccessibilityValue(metric.detail)
-        setAccessibilityHelp(metric.accessibilityHelp)
-    }
-
-    private func color(for metric: SystemMetric) -> NSColor {
-        guard let value = metric.clampedValue else { return .secondaryLabelColor }
-        if metric.kind == .power { return .systemBlue }
-        if metric.kind == .battery || metric.kind == .mouseBattery {
-            if value <= 0.2 { return .systemRed }
-            if value <= 0.4 { return .systemOrange }
-            return .systemGreen
-        }
-        if value >= 0.9 { return .systemRed }
-        if value >= 0.7 { return .systemOrange }
-        return .systemGreen
-    }
-
-    private func symbol(for kind: SystemMetric.Kind) -> String {
-        switch kind {
-        case .cpu: return "cpu"
-        case .gpu: return "display"
-        case .memory: return "memorychip"
-        case .disk: return "internaldrive"
-        case .power: return "bolt"
-        case .thermal: return "thermometer.medium"
-        case .network: return "arrow.up.arrow.down"
-        case .battery: return "battery.75percent"
-        case .mouseBattery: return "computermouse"
-        }
-    }
-}
-
-final class QuotaProgressBar: NSView {
-    private var value: CGFloat
-    private var color: NSColor
-
-    init(value: Double, color: NSColor) {
-        self.value = CGFloat(min(max(value, 0), 1))
-        self.color = color
-        super.init(frame: .zero)
-        wantsLayer = true
-        setAccessibilityRole(.progressIndicator)
-        setAccessibilityValue(value)
-    }
-
-    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
-
-    func update(value: Double, color: NSColor, animated: Bool) {
-        self.value = CGFloat(min(max(value, 0), 1))
-        self.color = color
-        setAccessibilityValue(value)
-        if animated {
-            NSAnimationContext.runAnimationGroup { context in
-                context.duration = 0.2
-                animator().needsDisplay = true
-            }
-        } else {
-            needsDisplay = true
-        }
-    }
-
-    override func draw(_ dirtyRect: NSRect) {
-        super.draw(dirtyRect)
-        let track = NSBezierPath(roundedRect: bounds, xRadius: bounds.height / 2, yRadius: bounds.height / 2)
-        NSColor.separatorColor.withAlphaComponent(0.12).setFill()
-        track.fill()
-        guard value > 0 else { return }
-        let fillRect = NSRect(x: 0, y: 0, width: bounds.width * value, height: bounds.height)
-        let fill = NSBezierPath(roundedRect: fillRect, xRadius: bounds.height / 2, yRadius: bounds.height / 2)
-        color.setFill()
-        fill.fill()
-    }
 }
 
 /// 存储扫描运行在 detached 任务里，Task.cancel() 传不进去；
